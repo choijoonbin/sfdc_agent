@@ -136,6 +136,7 @@
     "SOURCE_ACQUISITION_MEMBER_UNPROVEN": "source-preparation",
     "SOURCE_ACQUISITION_SCOPE_CHANGED": "source-preparation",
     "SOURCE_ACQUISITION_SELECTION_INVALID": "source-preparation",
-    "SOURCE_ACQUISITION_VERIFIER_REQUIRED": "source-preparation"
+    "SOURCE_ACQUISITION_VERIFIER_REQUIRED": "source-preparation",
+    "SOURCE_PUBLIC_CONTROL_STATE_IDENTITY_INVALID": "generation"
   }
 }
