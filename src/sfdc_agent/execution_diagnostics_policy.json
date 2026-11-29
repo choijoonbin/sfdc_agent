@@ -48,6 +48,7 @@
     "MANAGED_EXECUTION_FAILED": "runtime",
     "EXECUTION_PREVIEW_UNAVAILABLE": "output-validation",
     "EXECUTION_OUTPUT_TOO_LARGE": "output-validation",
+    "EXECUTION_OUTPUT_INVALID": "output-validation",
     "EXECUTION_ANALYSIS_MISSING": "output-validation",
     "FIGMA_MCP_AUTH_REQUIRED": "source-preparation",
     "FIGMA_MCP_CONFIG_REQUIRED": "source-preparation",

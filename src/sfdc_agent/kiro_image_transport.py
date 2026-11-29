@@ -18,6 +18,26 @@ from .kiro_image_guard import read_image_authority_receipts, verify_image_file
 
 AGENT_NAME = "sfdc-conversion-image-headless"
 _GUARD = Path(__file__).with_name("kiro_image_guard.py").resolve()
+IMAGE_DELIVERY_STAGE = "image-delivery-validation"
+IMAGE_DELIVERY_REASONS = frozenset({
+    "invalid-event", "missing-read", "duplicate-read", "tool-failed", "incomplete-read",
+    "session-invalid", "authority-unavailable", "authority-invalid", "authority-mismatch",
+    "image-changed", "validation-error",
+})
+
+
+class ImageDeliveryFailure(ValueError):
+    """Safe classification only; never retain CLI events or hook contents."""
+
+    def __init__(self, reason):
+        if reason not in IMAGE_DELIVERY_REASONS:
+            raise ValueError("Unknown image delivery failure classification.")
+        super().__init__("The immutable reference image delivery was not verified.")
+        self.reason = reason
+
+    def receipt(self):
+        return {"schemaVersion": 1, "status": "failed", "stage": IMAGE_DELIVERY_STAGE,
+                "reason": self.reason}
 
 
 @dataclass(frozen=True)
@@ -83,36 +103,53 @@ def verify_image_delivery(body: bytes, transport: ImageTransport) -> tuple[bytes
     for line in body.splitlines():
         if not line.strip():
             continue
-        event = json.loads(line)
-        data = event["data"]
-        if not isinstance(data, dict):
-            raise ValueError("Invalid image transport response.")
+        try:
+            event = json.loads(line)
+            data, event_type = event["data"], event["type"]
+            if not isinstance(data, dict) or not isinstance(event_type, str):
+                raise ValueError
+        except (ValueError, KeyError, TypeError, UnicodeError, RecursionError):
+            raise ImageDeliveryFailure("invalid-event") from None
         if session := data.get("sessionId"):
             if not isinstance(session, str):
-                raise ValueError("Invalid image transport session identity.")
+                raise ImageDeliveryFailure("session-invalid")
             sessions.add(session)
-        update = data.get("update") if event["type"] == "sessionUpdate" else None
+        update = data.get("update") if event_type == "sessionUpdate" else None
         if isinstance(update, dict) and update.get("sessionUpdate") in {"tool_call", "tool_call_update"}:
             identity = update.get("toolCallId")
             if not isinstance(identity, str) or not identity:
-                raise ValueError("Invalid image read transaction identity.")
+                raise ImageDeliveryFailure("invalid-event")
             ids.add(identity)
-            if len(ids) > 1 or update.get("status") in {"failed", "cancelled"}:
-                raise ValueError("The immutable reference image was not read exactly once.")
+            if len(ids) > 1:
+                raise ImageDeliveryFailure("duplicate-read")
+            if update.get("status") in {"failed", "cancelled"}:
+                raise ImageDeliveryFailure("tool-failed")
             if update.get("status") == "completed":
                 completed.add(identity)
             continue
         filtered.append(line)
-    if len(ids) != 1 or completed != ids or len(sessions) != 1:
-        raise ValueError("The immutable reference image has no completed read transaction.")
-    pre, post = read_image_authority_receipts(transport.manifest)
+    if not ids:
+        raise ImageDeliveryFailure("missing-read")
+    if completed != ids:
+        raise ImageDeliveryFailure("incomplete-read")
+    if len(sessions) != 1:
+        raise ImageDeliveryFailure("session-invalid")
+    try:
+        pre, post = read_image_authority_receipts(transport.manifest)
+    except OSError:
+        raise ImageDeliveryFailure("authority-unavailable") from None
+    except (ValueError, KeyError, TypeError, UnicodeError, RecursionError):
+        raise ImageDeliveryFailure("authority-invalid") from None
     expected_session = hashlib.sha256(next(iter(sessions)).encode()).hexdigest()
     for record, phase in ((pre, "PreToolUse"), (post, "PostToolUse")):
         if record != {"phase": phase, "tool": "read_file", "sha256": transport.image.binding.sha256,
                       "sessionSha256": expected_session}:
-            raise ValueError("The image read authority receipt does not match.")
-    verify_image_file({"imagePath": str(transport.workspace / "reference.png"),
-                       "sha256": transport.image.binding.sha256, "bytes": transport.image.binding.bytes})
+            raise ImageDeliveryFailure("authority-mismatch")
+    try:
+        verify_image_file({"imagePath": str(transport.workspace / "reference.png"),
+                           "sha256": transport.image.binding.sha256, "bytes": transport.image.binding.bytes})
+    except (OSError, ValueError, KeyError, TypeError):
+        raise ImageDeliveryFailure("image-changed") from None
     receipt = {"schemaVersion": 1, "status": "read-verified", "transport": "kiro-headless-read-file-image",
                "reference": transport.image.receipt(), "completedReads": 1,
                "modelInputResolution": "unreported", "providerMayResize": True}

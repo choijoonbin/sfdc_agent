@@ -10,7 +10,7 @@ import re
 from typing import Any, Protocol
 from urllib.error import HTTPError, URLError
 from urllib.request import HTTPRedirectHandler, Request, build_opener
-from .provider_capabilities import provider_receipt
+from .provider_capabilities import provider_receipt, response_contract_receipt
 
 
 class ProviderError(RuntimeError):
@@ -93,9 +93,13 @@ class KiroProvider:
     def complete(
         self, task: str, evidence: dict[str, Any] | str, schema: dict[str, Any]
     ) -> dict[str, Any]:
-        return self.complete_rendered(f"{_prompt(task, schema)}\n\nSource evidence (JSON):\n{_evidence_text(evidence)}")
+        return self._complete_prompt(f"{_prompt(task, schema)}\n\nSource evidence (JSON):\n{_evidence_text(evidence)}",
+            response_contract_receipt("complete", "prompt", schema=schema))
 
     def complete_rendered(self, text: str) -> dict[str, Any]:
+        return self._complete_prompt(text, response_contract_receipt("complete_rendered", "prompt"))
+
+    def _complete_prompt(self, text: str, contract: dict) -> dict[str, Any]:
         # The synchronous provider protocol is invoked from a bounded worker
         # thread. Keep Kiro authentication on the same key-only headless path
         # as Screen and Story conversion; never fall back to ACP/local login.
@@ -104,16 +108,24 @@ class KiroProvider:
         async def complete() -> str:
             session = HeadlessKiroSession(read_key(), purpose="provider")
             try:
+                contract["status"] = "submitted"
                 response = await session.call("prompt", {"text": text}, timeout=self.timeout)
                 self.provider_receipt = session.provider_receipt
                 return response["text"]
             finally:
                 await session.close()
 
+        self.provider_receipt = provider_receipt(self.name, response_contract=contract)
         try:
-            return _parse_object(asyncio.run(complete()))
+            parsed = _parse_object(asyncio.run(complete()))
+            contract["status"] = "completed"
+            return parsed
         except SessionError as error:
             raise ProviderError(error.code, "The configured Kiro API-key request did not complete.") from None
+        finally:
+            if contract["status"] != "completed":
+                contract["status"] = "failed"
+            self.provider_receipt["responseContract"] = dict(contract)
 
 
 class _NoRedirect(HTTPRedirectHandler):
@@ -153,20 +165,24 @@ class OpenAIProvider:
     def complete(
         self, task: str, evidence: dict[str, Any] | str, schema: dict[str, Any]
     ) -> dict[str, Any]:
-        api_key = self._api_key()
         output_format = {"type": "json_object"}
         if schema.get("type") == "object" and _closed_objects(schema):
             output_format = {
                 "type": "json_schema", "name": "conversion_plan", "strict": True, "schema": schema,
             }
-        return self._complete(api_key, {
+        contract = response_contract_receipt("complete", output_format["type"], schema=schema,
+                                            support="implemented-format")
+        self.provider_receipt = provider_receipt(self.name, self.model, response_contract=contract)
+        return self._complete(self._api_key(), {
             "instructions": _prompt(task, schema),
             "input": _evidence_text(evidence),
             "text": {"format": output_format},
-        })
+        }, contract)
 
     def complete_rendered(self, text: str) -> dict[str, Any]:
-        return self._complete(self._api_key(), {"input": text, "text": {"format": {"type": "json_object"}}})
+        contract = response_contract_receipt("complete_rendered", "json_object", support="implemented-format")
+        self.provider_receipt = provider_receipt(self.name, self.model, response_contract=contract)
+        return self._complete(self._api_key(), {"input": text, "text": {"format": {"type": "json_object"}}}, contract)
 
     @staticmethod
     def _api_key() -> str:
@@ -175,7 +191,7 @@ class OpenAIProvider:
             raise ProviderError("OPENAI_KEY_MISSING", "Set OPENAI_API_KEY to use the OpenAI provider.")
         return api_key
 
-    def _complete(self, api_key: str, payload: dict[str, Any]) -> dict[str, Any]:
+    def _complete(self, api_key: str, payload: dict[str, Any], contract: dict) -> dict[str, Any]:
         body = {"model": self.model, "store": False, **payload}
         request = Request(
             "https://api.openai.com/v1/responses",
@@ -183,26 +199,42 @@ class OpenAIProvider:
             headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
             method="POST",
         )
+        reported_model = None
         try:
-            with build_opener(_NoRedirect()).open(request, timeout=self.timeout) as response:
-                data = response.read(_max_response_bytes + 1)
-            result = _parse_object(data.decode("utf-8"))
-        except HTTPError as error:
-            raise ProviderError(f"OPENAI_HTTP_{error.code}", "The OpenAI API rejected the request.") from None
-        except (URLError, TimeoutError, OSError):
-            raise ProviderError("OPENAI_UNAVAILABLE", "The OpenAI API request could not complete.") from None
-        except UnicodeError:
-            raise ProviderError("MODEL_INVALID_RESPONSE", "The OpenAI response was not valid UTF-8.") from None
-        if result.get("status") != "completed":
-            raise ProviderError("OPENAI_INCOMPLETE", "The OpenAI response did not complete.")
-        self.provider_receipt = provider_receipt(self.name, self.model, result.get("model"))
-        content = [
-            part for item in result.get("output", []) if item.get("type") == "message"
-            for part in item.get("content", [])
-        ]
-        if any(part.get("type") == "refusal" for part in content):
-            raise ProviderError("OPENAI_REFUSAL", "The OpenAI provider refused this request.")
-        return _parse_object("".join(part.get("text", "") for part in content if part.get("type") == "output_text"))
+            contract["status"] = "submitted"
+            try:
+                with build_opener(_NoRedirect()).open(request, timeout=self.timeout) as response:
+                    data = response.read(_max_response_bytes + 1)
+                result = _parse_object(data.decode("utf-8"))
+            except HTTPError as error:
+                raise ProviderError(f"OPENAI_HTTP_{error.code}", "The OpenAI API rejected the request.") from None
+            except (URLError, TimeoutError, OSError):
+                raise ProviderError("OPENAI_UNAVAILABLE", "The OpenAI API request could not complete.") from None
+            except UnicodeError:
+                raise ProviderError("MODEL_INVALID_RESPONSE", "The OpenAI response was not valid UTF-8.") from None
+            if result.get("status") != "completed":
+                raise ProviderError("OPENAI_INCOMPLETE", "The OpenAI response did not complete.")
+            reported_model = result.get("model")
+            output = result.get("output")
+            if not isinstance(output, list) or any(not isinstance(item, dict) for item in output):
+                raise ProviderError("MODEL_INVALID_RESPONSE", "The OpenAI output envelope was invalid.")
+            messages = [item for item in output if item.get("type") == "message"]
+            if any(not isinstance(item.get("content"), list) for item in messages):
+                raise ProviderError("MODEL_INVALID_RESPONSE", "The OpenAI message envelope was invalid.")
+            content = [part for item in messages for part in item["content"]]
+            if any(not isinstance(part, dict) for part in content):
+                raise ProviderError("MODEL_INVALID_RESPONSE", "The OpenAI content envelope was invalid.")
+            if any(part.get("type") == "refusal" for part in content):
+                raise ProviderError("OPENAI_REFUSAL", "The OpenAI provider refused this request.")
+            if any(part.get("type") == "output_text" and not isinstance(part.get("text"), str) for part in content):
+                raise ProviderError("MODEL_INVALID_RESPONSE", "The OpenAI text envelope was invalid.")
+            parsed = _parse_object("".join(part.get("text", "") for part in content if part.get("type") == "output_text"))
+            contract["status"] = "completed"
+            return parsed
+        finally:
+            if contract["status"] != "completed":
+                contract["status"] = "failed"
+            self.provider_receipt = provider_receipt(self.name, self.model, reported_model, response_contract=contract)
 
 
 def create_provider(

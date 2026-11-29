@@ -5,6 +5,7 @@ import signal
 from importlib.resources import files
 from pathlib import Path
 import unittest
+from unittest.mock import Mock, patch
 
 from sfdc_agent.execution_diagnostics import decode_worker_failure, safe_diagnostic
 import test_managed_execution as fixtures
@@ -123,6 +124,83 @@ class ActualWorkerDiagnosticTests(unittest.IsolatedAsyncioTestCase):
     setUp = fixtures.ManagedExecutionTests.setUp
     request = fixtures.ManagedExecutionTests.request
     write_runner = fixtures.ManagedExecutionTests.write_runner
+
+    async def test_direct_rest_selector_is_accepted_only_for_the_bound_source_on_the_actual_http_route(self):
+        capabilities = Path(self.directory) / 'nextbss/engine/managed-runtime-capabilities.json'
+        value = json.loads(capabilities.read_text())
+        value.update(sourceAcquisitionVersion=1, sourceAcquisitions=['REST_FIRST'])
+        capabilities.write_text(json.dumps(value))
+        replacement = """
+analysis.source.version = 'fixture-version';
+analysis.analysisMethod = 'nova'; analysis.sourceDigest = 'f'.repeat(64); analysis.digest = 'e'.repeat(64);
+analysis.contract = {schemaVersion:1,analysisEngine:'NOVA',sourceAcquisition:'REST_FIRST',actualAcquisition:'REST',
+  sourceDigest:'a'.repeat(64),sceneSha256:'d'.repeat(64),designReleaseId:request.designReleaseId,
+  promptReleaseId:request.promptReleaseId,generatorSourceSha256:'c'.repeat(64)};
+analysis.allowedGenerationEngines = ['NOVA','KIRO'];
+analysis.generationOptions = [{engine:'NOVA',available:true},{engine:'KIRO',available:true}];
+analysis.sourceEvidence = {schemaVersion:2,rawSnapshotSha256:'a'.repeat(64),sceneSha256:'d'.repeat(64),
+  identity:{fileKey:'FrameDocument',nodeId:'1:2',actualRevision:'fixture-version',requestedRevision:'fixture-version'},
+  provenance:{kind:'figma-rest',remoteRevisionLinked:true}};
+const raw = Buffer.from(JSON.stringify({analysis,input:{request,plan:'opaque-protocol-fixture',screenInput:{schemaVersion:1,
+  sourceAcquisition:'REST_FIRST',actualAcquisition:'REST',sourceDigest:'a'.repeat(64),sceneSha256:'d'.repeat(64),sourceStorage:'nova-plan'}}}));
+"""
+        original = 'const raw = Buffer.from(JSON.stringify({analysis,input:{request}}));'
+        self.assertIn(original, fixtures.ANALYSIS_SCRIPT)
+        self.write_runner(fixtures.ANALYSIS_SCRIPT.replace(original, replacement))
+        payload = {**fixtures.EXECUTION, 'sourceAcquisition': 'REST_FIRST', 'renderNodeId': '1:2',
+                   'sourceReference': 'https://www.figma.com/design/FrameDocument?node-id=1-2&version-id=fixture-version'}
+        status, body, _ = await self.request(payload)
+        self.assertEqual(status, 200)
+        self.assertEqual(body['status'], 'REVIEW_REQUIRED')
+        for render in ['1:3', '9:9']:
+            with self.subTest(render=render):
+                status, body, _ = await self.request({**payload, 'renderNodeId': render})
+                self.assertEqual(status, 502)
+                self.assertEqual(body, {'schemaVersion': 1, 'code': 'EXECUTION_OUTPUT_INVALID', 'stage': 'output-validation'})
+
+    async def test_export_validation_failure_uses_existing_output_diagnostic_without_private_exception(self):
+        self.write_runner(fixtures.ANALYSIS_SCRIPT.replace("producerRuntimeSha256:'b'.repeat(64)",
+                                                         "producerRuntimeSha256:'c'.repeat(64)"))
+        status, body, _ = await self.request(fixtures.EXECUTION)
+        self.assertEqual(status, 502)
+        self.assertEqual(body, {'schemaVersion': 1, 'code': 'EXECUTION_OUTPUT_INVALID', 'stage': 'output-validation'})
+        self.assertNotIn('ANALYSIS_OUTPUT_INVALID', json.dumps(body))
+        self.assertNotIn(self.directory, json.dumps(body))
+
+    async def test_storage_publication_failure_is_not_misclassified_as_output_validation(self):
+        storage = Mock()
+        storage.prepare.return_value = {}
+        storage.publish_output.side_effect = ValueError('private-storage-diagnostic')
+        self.write_runner(fixtures.ANALYSIS_SCRIPT)
+        with patch('sfdc_agent.managed_execution.ManagedObjectStorage.configured', return_value=storage):
+            status, body, _ = await self.request(fixtures.EXECUTION)
+        self.assertEqual(status, 502)
+        self.assertEqual(body, {'detail': 'Managed execution did not return a usable result.'})
+        self.assertNotIn('private-storage-diagnostic', json.dumps(body))
+        storage.publish_output.assert_called_once()
+
+    async def test_zero_exit_does_not_hide_invalid_output_or_trust_a_failure_packet(self):
+        diagnostic = {'schemaVersion': 1, 'code': 'EXECUTION_OUTPUT_INVALID', 'stage': 'output-validation'}
+        bad = [b'private-worker-output', b'[]', b'{"status":"COMPLETED","title":"private-worker-output"}', packet()]
+        for output in bad:
+            self.write_runner('process.stdout.write(' + repr(output.decode()) + ');')
+            with self.subTest(output=bad.index(output)):
+                status, body, _ = await self.request(fixtures.GENERATION)
+                self.assertEqual(status, 502)
+                self.assertEqual(body, diagnostic)
+                self.assertNotIn('private-worker-output', json.dumps(body))
+        self.write_runner(fixtures.GENERATION_SCRIPT)
+        status, body, _ = await self.request(fixtures.GENERATION)
+        self.assertEqual(status, 200)
+        self.assertEqual(body['status'], 'COMPLETED')
+
+    async def test_compile_failure_packet_keeps_its_existing_specific_code(self):
+        for code in ['KIRO_LWC_COMPILE', 'KIRO_INVALID_LWC_TEMPLATE', 'KIRO_INVALID_LWC_JS']:
+            diagnostic = {'schemaVersion': 1, 'code': code, 'stage': 'generation'}
+            self.write_runner('process.stdout.write(' + repr(packet(diagnostic).decode()) + ');process.exitCode=1;')
+            status, body, _ = await self.request(fixtures.GENERATION)
+            self.assertEqual(status, 502)
+            self.assertEqual(body, diagnostic)
 
     async def test_reference_handoff_failure_reaches_service_with_output_validation_code(self):
         value = {'schemaVersion': 1, 'code': 'SOURCE_REFERENCE_CHANGED', 'stage': 'output-validation'}

@@ -15,7 +15,8 @@ from tempfile import mkdtemp
 
 from .config import project_root
 from .image_input import ImageInput
-from .kiro_image_transport import AGENT_NAME as IMAGE_AGENT_NAME, prepare_image_workspace, verify_image_delivery
+from .kiro_image_transport import (AGENT_NAME as IMAGE_AGENT_NAME, IMAGE_DELIVERY_STAGE,
+                                   ImageDeliveryFailure, prepare_image_workspace, verify_image_delivery)
 from .kiro_processes import OwnedProcesses, ProcessCleanupError
 from .provider_capabilities import cli_identity, provider_capabilities, provider_receipt, reported_stream_model
 from .provider_observation import StreamObservation, reported_usage
@@ -42,9 +43,13 @@ _FAILURE_CODES = frozenset({
 
 
 class SessionError(Exception):
-    def __init__(self, code, message):
+    def __init__(self, code, message, *, image_delivery_failure=None):
         super().__init__(message)
         self.code = code
+        if image_delivery_failure is not None:
+            if not isinstance(image_delivery_failure, ImageDeliveryFailure):
+                raise TypeError("Invalid image delivery failure classification.")
+            self.image_delivery_validation = image_delivery_failure.receipt()
 
 
 def read_key() -> str:
@@ -393,16 +398,21 @@ class HeadlessKiroSession:
             if image_transport is None:
                 result = parse_output(output, diagnostics=diagnostics)
             else:
+                stage = IMAGE_DELIVERY_STAGE
                 try:
                     text_output, image_receipt = verify_image_delivery(output, image_transport)
-                except (ValueError, KeyError, TypeError, OSError, UnicodeError, RecursionError):
-                    raise SessionError("KIRO_HEADLESS_INCOMPLETE", "원본 PNG가 모델 작업에 실제 전달됐는지 확인하지 못했습니다.") from None
-                result = parse_output(text_output, diagnostics=diagnostics)
-                result["toolCalls"] = [{"name": "read_file", "kind": "image", "status": "completed",
-                                        "sha256": image.binding.sha256}]
+                except (ValueError, KeyError, TypeError, OSError, UnicodeError, RecursionError) as error:
+                    failure = error if isinstance(error, ImageDeliveryFailure) else ImageDeliveryFailure("validation-error")
+                    self.provider_receipt["imageDeliveryValidation"] = failure.receipt()
+                    raise SessionError("KIRO_HEADLESS_INCOMPLETE", "원본 PNG가 모델 작업에 실제 전달됐는지 확인하지 못했습니다.",
+                                       image_delivery_failure=failure) from None
                 image_receipt["transportPromptSha256"] = hashlib.sha256(transport_prompt.encode()).hexdigest()
                 self.provider_receipt["imageInput"] = image_receipt
                 self.provider_receipt["capabilities"] = provider_capabilities("kiro", image_verified=True)
+                stage = "parse"
+                result = parse_output(text_output, diagnostics=diagnostics)
+                result["toolCalls"] = [{"name": "read_file", "kind": "image", "status": "completed",
+                                        "sha256": image.binding.sha256}]
             self.provider_receipt["reportedModel"] = reported_stream_model(output)
             performance.update(reported_usage(output))
             performance['parseMs'] = max(0, round((loop.time() - parse_started) * 1000))
@@ -413,8 +423,10 @@ class HeadlessKiroSession:
             primary = error
             if isinstance(error, SessionError):
                 code = error.code if error.code in _FAILURE_CODES else "KIRO_SESSION_FAILED"
+                image_failure = getattr(error, "image_delivery_validation", None)
+                safe_reason = {"reason": image_failure["reason"]} if image_failure is not None else {}
                 # Unreturned measurements stay null. Never retain CLI text or exception messages.
-                logger.warning("Kiro headless failure %s", json.dumps({"stage": stage, "code": code, **diagnostics}))
+                logger.warning("Kiro headless failure %s", json.dumps({"stage": stage, "code": code, **safe_reason, **diagnostics}))
                 from .kiro_readiness import record_auth_failure
                 record_auth_failure(self._key, error.code)
             raise

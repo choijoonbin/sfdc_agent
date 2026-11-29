@@ -11,6 +11,7 @@ from unittest.mock import patch
 
 from pydantic import ValidationError
 from sfdc_agent.managed_execution import ExecutionRequest, _requires_remote_figma, _check_component_library_configuration
+from sfdc_agent.screen_analysis_contract import validate_checkpoint
 
 
 def checkpoint(engine='NOVA', acquisition='REST_FIRST', actual='REST', archive=None):
@@ -49,7 +50,89 @@ def request(record, engine='KIRO', acquisition='REST_FIRST', archive=None, measu
     return payload
 
 
+def direct_rest_analysis():
+    record = checkpoint()
+    source = record['analysis']['source']
+    source.update(fileKey='Fixture', nodeId='1:2')
+    record['analysis']['sourceEvidence'] = {
+        'schemaVersion': 2, 'rawSnapshotSha256': 'a' * 64, 'sceneSha256': 'd' * 64,
+        'identity': {'fileKey': 'Fixture', 'nodeId': '1:2', 'actualRevision': 'fixture-version', 'requestedRevision': 'fixture-version'},
+        'provenance': {'kind': 'figma-rest', 'remoteRevisionLinked': True}}
+    payload = request(record, engine='NOVA')
+    payload.pop('analysis');payload.pop('analysisJobId')
+    payload.update(operation='ANALYZE', renderNodeId='1:2')
+    payload['sourceReference'] += '&version-id=fixture-version'
+    return record, payload
+
+
 class ScreenAnalysisContractTests(unittest.TestCase):
+    def test_direct_rest_frame_explicit_same_id_uses_the_real_analysis_request_and_output_shape(self):
+        record, payload = direct_rest_analysis()
+        actual = ExecutionRequest.model_validate(payload)
+        result = validate_checkpoint(actual, encoded(record))
+        self.assertEqual(result['contract']['actualAcquisition'], 'REST')
+        self.assertNotIn('planningSelection', record['analysis'])
+        self.assertNotIn('planningImageSource', result)
+        # Live REST may omit a requested revision while proving its returned one.
+        payload['sourceReference'] = payload['sourceReference'].replace('&version-id=fixture-version', '')
+        record['analysis']['sourceEvidence']['identity']['requestedRevision'] = None
+        validate_checkpoint(ExecutionRequest.model_validate(payload), encoded(record))
+
+    def test_direct_rest_selection_never_authorizes_a_child_alias_missing_evidence_or_changed_pin(self):
+        changes = [
+            lambda r, p: p.update(renderNodeId='1:3'),
+            lambda r, p: r['analysis']['source'].update(nodeId='1:3'),
+            lambda r, p: r['analysis']['source'].update(fileKey='OtherFile'),
+            lambda r, p: r['analysis']['source'].update(version='different-version'),
+            lambda r, p: r['analysis']['source'].update(local=True),
+            lambda r, p: r['analysis']['source'].update(local=None),
+            lambda r, p: r['analysis']['source'].update(local=0),
+            lambda r, p: r['analysis']['source'].update(local='false'),
+            lambda r, p: r['analysis'].pop('sourceEvidence'),
+            lambda r, p: r['analysis']['sourceEvidence'].update(schemaVersion=1),
+            lambda r, p: r['analysis']['sourceEvidence'].update(schemaVersion=True),
+            lambda r, p: r['analysis']['sourceEvidence']['identity'].update(nodeId='1:3'),
+            lambda r, p: r['analysis']['sourceEvidence']['identity'].update(fileKey='OtherFile'),
+            lambda r, p: r['analysis']['sourceEvidence']['identity'].update(actualRevision='different-version'),
+            lambda r, p: r['analysis']['sourceEvidence']['identity'].update(requestedRevision=None),
+            lambda r, p: r['analysis']['sourceEvidence']['provenance'].update(remoteRevisionLinked=False),
+            lambda r, p: r['analysis']['sourceEvidence']['provenance'].update(remoteRevisionLinked=1),
+            lambda r, p: r['analysis']['sourceEvidence']['provenance'].update(kind='figma-mcp'),
+            lambda r, p: r['analysis']['sourceEvidence'].update(rawSnapshotSha256='0' * 64),
+            lambda r, p: r['analysis']['sourceEvidence'].update(sceneSha256='0' * 64),
+            lambda r, p: r['input']['screenInput'].update(sourceDigest='0' * 64),
+            lambda r, p: r['input']['screenInput'].update(sceneSha256='0' * 64),
+            lambda r, p: r['analysis']['contract'].update(planningSelectionSha256='0' * 64),
+        ]
+        for index, change in enumerate(changes):
+            record, payload = direct_rest_analysis();change(record, payload)
+            with self.subTest(change=index), self.assertRaisesRegex(ValueError, 'SCREEN_ANALYSIS_CONTRACT_INVALID'):
+                validate_checkpoint(ExecutionRequest.model_validate(payload), encoded(record))
+
+    def test_direct_selection_rejects_ambiguous_queries_foreign_origin_and_unverified_mcp(self):
+        for suffix in ['&node-id=1-2', '&node-id=1-3', '&version-id=fixture-version', '&version=fixture-version']:
+            record, payload = direct_rest_analysis();payload['sourceReference'] += suffix
+            with self.subTest(suffix=suffix), self.assertRaisesRegex(ValueError, 'SCREEN_ANALYSIS_CONTRACT_INVALID'):
+                validate_checkpoint(ExecutionRequest.model_validate(payload), encoded(record))
+        record, payload = direct_rest_analysis()
+        for url in [payload['sourceReference'].replace('www.figma.com', 'untrusted.invalid'),
+                    payload['sourceReference'].replace('https:', 'http:'),
+                    payload['sourceReference'].replace('www.figma.com', 'user@www.figma.com'),
+                    payload['sourceReference'].replace('www.figma.com', 'www.figma.com:8443'),
+                    payload['sourceReference'].replace('/Fixture?', '/%46ixture?'),
+                    payload['sourceReference'].replace('node-id=1-2', 'node-id=')]:
+            changed = {**payload, 'sourceReference': url}
+            # Some malformed URLs are already refused by the outer API schema.
+            with self.subTest(url=url), self.assertRaises(ValueError):
+                validate_checkpoint(ExecutionRequest.model_validate(changed), encoded(record))
+        record, payload = direct_rest_analysis()
+        record['analysis']['contract'].update(sourceAcquisition='MCP_ONLY', actualAcquisition='MCP')
+        record['input']['screenInput'].update(sourceAcquisition='MCP_ONLY', actualAcquisition='MCP')
+        payload['engine'] = 'KIRO';payload['sourceAcquisition'] = 'MCP_ONLY'
+        record['analysis']['contract']['analysisEngine'] = 'KIRO';record['analysis']['analysisMethod'] = 'kiro'
+        with self.assertRaisesRegex(ValueError, 'SCREEN_ANALYSIS_CONTRACT_INVALID'):
+            validate_checkpoint(ExecutionRequest.model_validate(payload), encoded(record))
+
     def test_parent_and_render_selection_are_digest_bound_without_upgrading_legacy(self):
         record=checkpoint()
         selection={'schemaVersion':1,'requestedNodeId':'1:2','planningRootId':'1:2','renderNodeId':'1:3','sourceVersion':'fixture-version',

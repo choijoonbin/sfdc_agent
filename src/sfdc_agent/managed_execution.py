@@ -119,6 +119,16 @@ def _check_component_library_configuration(payload: ExecutionRequest) -> None:
 
 
 def _parse_result(output: bytes, operation: str) -> ExecutionResult:
+    try:
+        return _validate_result(output, operation)
+    except (IncompleteExecution, ValueError, TypeError, KeyError, RecursionError):
+        # A zero exit code does not certify the worker's output contract. Reuse
+        # the content-free failure protocol; never forward output or exceptions.
+        raise WorkerExecutionFailure({"schemaVersion": 1, "code": "EXECUTION_OUTPUT_INVALID",
+                                      "stage": "output-validation"}) from None
+
+
+def _validate_result(output: bytes, operation: str) -> ExecutionResult:
     result = ExecutionResult.model_validate(_decode_json(output))
     if result.summary is not None and len(_encode_json(result.summary)) > _SUMMARY_BYTES:
         raise IncompleteExecution
@@ -188,7 +198,15 @@ async def _execute(payload: ExecutionRequest) -> ExecutionResult:
                     output = await _run_process(binary, runner, scratch, timeout, encoded, environment)
                     result = _parse_result(output, payload.operation)
                     if directory:
-                        verify_analysis_output(directory, payload, result, engine_root().resolve(strict=True))
+                        analysis_runtime_root = engine_root().resolve(strict=True)
+                        try:
+                            verify_analysis_output(directory, payload, result, analysis_runtime_root)
+                        except ValueError:
+                            # Export/checkpoint validation is the same bounded
+                            # output contract as stdout parsing. Storage publish
+                            # remains a separate failure boundary below.
+                            raise WorkerExecutionFailure({"schemaVersion": 1, "code": "EXECUTION_OUTPUT_INVALID",
+                                                          "stage": "output-validation"}) from None
                         if storage:
                             await storage_io(storage.publish_output, directory,
                                 f'analysis/{payload.jobId}/{payload.attempt}', 'manifest.json',

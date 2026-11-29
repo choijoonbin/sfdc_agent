@@ -15,8 +15,9 @@ from urllib.request import Request, build_opener
 
 from .config import project_root
 from .providers import (
-    ProviderError, _evidence_text, _max_response_bytes, _NoRedirect, _parse_object, _prompt,
+    ProviderError, _closed_objects, _evidence_text, _max_response_bytes, _NoRedirect, _parse_object, _prompt,
 )
+from .provider_capabilities import provider_receipt, response_contract_receipt
 
 
 logger = logging.getLogger(__name__)
@@ -28,6 +29,7 @@ _REQUIRED = (
 _OPTIONAL = {
     "TOKEN_TIMEOUT_SECONDS": "30", "REQUEST_TIMEOUT_SECONDS": "120",
     "MAX_COMPLETION_TOKENS": "16384", "REASONING_EFFORT": "",
+    "RESPONSE_FORMAT": "prompt", "STRUCTURED_MODEL": "", "STRUCTURED_MODEL_VERSION": "",
 }
 _SETTINGS = (*_REQUIRED, *_OPTIONAL)
 _ENV_NAMES = {_PREFIX + name for name in _SETTINGS}
@@ -35,6 +37,64 @@ _DEPLOYMENT = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}")
 _TENANT = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9.-]{0,252}")
 _EFFORT = {"", "none", "minimal", "low", "medium", "high", "xhigh"}
 _FINISH = {"stop", "length", "content_filter", "tool_calls", "function_call"}
+# A deliberate supported subset, not a guess from an enterprise deployment alias.
+# https://learn.microsoft.com/en-us/azure/foundry/openai/how-to/structured-outputs
+_STRUCTURED_MODELS = {
+    "gpt-4o": {"2024-08-06", "2024-11-20"}, "gpt-4o-mini": {"2024-07-18"},
+    "gpt-4.1": {"2025-04-14"}, "gpt-4.1-mini": {"2025-04-14"}, "gpt-4.1-nano": {"2025-04-14"},
+    "gpt-5": {"2025-08-07"}, "gpt-5-mini": {"2025-08-07"}, "gpt-5-nano": {"2025-08-07"},
+    "gpt-5.1": {"2025-11-13"}, "gpt-5.1-chat": {"2025-11-13"},
+    "o1": {"2024-12-17"}, "o3-mini": {"2025-01-31"}, "o3": {"2025-04-16"}, "o4-mini": {"2025-04-16"},
+}
+_STRUCTURED_APIS = frozenset({"2024-08-01-preview", "2024-10-21"})
+
+
+def _structured_support(model, version, api_version):
+    return version in _STRUCTURED_MODELS.get(model, ()) and api_version in _STRUCTURED_APIS
+
+
+def _supported_schema(schema):
+    """Conservative Azure subset eligibility, without deleting caller constraints.
+
+    Application validation still owns meaning and any additional business rules.
+    Unsupported schemas fail before authentication rather than being downgraded.
+    """
+    keywords = {"type", "properties", "required", "additionalProperties", "items", "anyOf", "enum",
+                "$defs", "$ref", "title", "description"}
+    primitives = {"string", "number", "integer", "boolean", "object", "array", "null"}
+    property_count = 0
+
+    def visit(node, depth=0):
+        nonlocal property_count
+        if not isinstance(node, dict) or node.keys() - keywords:
+            return False
+        kind = node.get("type")
+        if kind is not None and not (isinstance(kind, str) and kind in primitives
+            or isinstance(kind, list) and len(kind) == 2 and "null" in kind
+            and all(isinstance(item, str) and item in primitives for item in kind)):
+            return False
+        depth += int(kind == "object" or "properties" in node)
+        properties, definitions = node.get("properties", {}), node.get("$defs", {})
+        if not isinstance(properties, dict) or not isinstance(definitions, dict) or depth > 5:
+            return False
+        property_count += len(properties)
+        if property_count > 100 or not _closed_objects(node):
+            return False
+        if "$ref" in node and (not isinstance(node["$ref"], str)
+            or node["$ref"] != "#" and not node["$ref"].startswith("#/$defs/")):
+            return False
+        variants = node.get("anyOf", [])
+        if not isinstance(variants, list):
+            return False
+        children = [*properties.values(), *variants]
+        if "items" in node:
+            children.append(node["items"])
+        return all(visit(child, depth) for child in children) and all(visit(child) for child in definitions.values())
+
+    try:
+        return isinstance(schema, dict) and schema.get("type") == "object" and "anyOf" not in schema and visit(schema)
+    except (ValueError, TypeError, RecursionError):
+        return False
 
 
 def _read_local_settings() -> dict[str, str]:
@@ -84,6 +144,9 @@ class AzureSettings:
     request_timeout_seconds: float
     max_completion_tokens: int
     reasoning_effort: str
+    response_format: str = "prompt"
+    structured_model: str = ""
+    structured_model_version: str = ""
 
     @classmethod
     def from_environment(cls):
@@ -110,6 +173,7 @@ class AzureSettings:
         request_timeout = float(values["REQUEST_TIMEOUT_SECONDS"])
         token_limit = int(values["MAX_COMPLETION_TOKENS"])
         effort = values["REASONING_EFFORT"]
+        response_format = values["RESPONSE_FORMAT"]
         if (
             any(char.isspace() or char in "\\?#" for char in base)
             or url.scheme != "https" or not url.hostname
@@ -118,6 +182,11 @@ class AzureSettings:
             or not _TENANT.fullmatch(tenant) or not _DEPLOYMENT.fullmatch(model) or effort not in _EFFORT
             or not 1 <= token_timeout <= 600 or not 1 <= request_timeout <= 600
             or not 1 <= token_limit <= 128_000
+            or response_format not in {"prompt", "json_schema"}
+        ):
+            raise ValueError
+        if response_format == "json_schema" and not _structured_support(
+            values["STRUCTURED_MODEL"], values["STRUCTURED_MODEL_VERSION"], version
         ):
             raise ValueError
         # Validate the URL port and subscription header before attempting authentication.
@@ -125,7 +194,8 @@ class AzureSettings:
         if any(not 33 <= ord(char) <= 126 for char in values["SUBSCRIPTION_KEY"]):
             raise ValueError
         return cls(base, version, values["TOKEN_SCOPE"], tenant, values["CLIENT_ID"], values["CLIENT_SECRET"],
-                   values["SUBSCRIPTION_KEY"], model, token_timeout, request_timeout, token_limit, effort)
+                   values["SUBSCRIPTION_KEY"], model, token_timeout, request_timeout, token_limit, effort,
+                   response_format, values["STRUCTURED_MODEL"], values["STRUCTURED_MODEL_VERSION"])
 
 
 def _post(request: Request, timeout: float, stage: str) -> dict:
@@ -200,19 +270,39 @@ class AzureOpenAIProvider:
         self.settings = settings
         self.timeout = min(timeout, settings.request_timeout_seconds)
         self._token = _EntraToken(settings)
-        from .provider_capabilities import provider_receipt
+        if settings.response_format not in {"prompt", "json_schema"} or settings.response_format == "json_schema" and (
+            self.model != settings.chat_model or not _structured_support(
+                settings.structured_model, settings.structured_model_version, settings.api_version)
+        ):
+            raise ProviderError("AZURE_CONFIG_INVALID", "Structured-output support requires the configured deployment and supported model/API profile.")
         self.provider_receipt = provider_receipt(self.name, self.model)
 
     def complete(self, task: str, evidence: dict | str, schema: dict) -> dict:
+        self.provider_receipt = provider_receipt(self.name, self.model)
+        strict = self.settings.response_format == "json_schema"
+        if strict and not _supported_schema(schema):
+            raise ProviderError("AZURE_CONFIG_INVALID", "Strict output requires the supported closed-object Azure JSON Schema subset.")
+        contract = response_contract_receipt("complete", "json_schema" if strict else "prompt", schema=schema,
+            support="operator-declared-model-api" if strict else "not-enabled")
+        if strict:
+            contract.update(apiVersion=self.settings.api_version,
+                            modelSnapshot=self.settings.structured_model + "@" + self.settings.structured_model_version)
+        response_format = {"type": "json_schema", "json_schema": {
+            "name": "conversion_plan", "strict": True, "schema": schema,
+        }} if strict else None
         return self._complete([
             {"role": "system", "content": _prompt(task, schema)},
             {"role": "user", "content": _evidence_text(evidence)},
-        ])
+        ], contract, response_format=response_format)
 
     def complete_rendered(self, text: str) -> dict:
-        return self._complete([{"role": "user", "content": text}])
+        self.provider_receipt = provider_receipt(self.name, self.model)
+        if self.settings.response_format == "json_schema":
+            raise ProviderError("AZURE_CONFIG_INVALID", "A rendered prompt has no explicit schema; strict output cannot be downgraded.")
+        return self._complete([{"role": "user", "content": text}],
+            response_contract_receipt("complete_rendered", "prompt"))
 
-    def _complete(self, messages: list[dict[str, str]]) -> dict:
+    def _complete(self, messages: list[dict[str, str]], contract: dict, *, response_format=None) -> dict:
         settings = self.settings
         body = {
             "model": self.model,
@@ -221,16 +311,20 @@ class AzureOpenAIProvider:
         }
         if settings.reasoning_effort:
             body["reasoning_effort"] = settings.reasoning_effort
+        if response_format is not None:
+            body["response_format"] = response_format
         version = urlencode({"api-version": settings.api_version})
         path = f"/openai/deployments/{quote(self.model, safe='')}/chat/completions?{version}"
-        request = Request(settings.base_url + path, data=json.dumps(body, ensure_ascii=False, allow_nan=False).encode(),
-                          headers={"Authorization": f"Bearer {self._token.get()}", "api-key": settings.subscription_key,
-                                   "Content-Type": "application/json"}, method="POST")
         started = monotonic()
+        reported_model = None
+        self.provider_receipt = provider_receipt(self.name, self.model, response_contract=contract)
         try:
+            request = Request(settings.base_url + path, data=json.dumps(body, ensure_ascii=False, allow_nan=False).encode(),
+                              headers={"Authorization": f"Bearer {self._token.get()}", "api-key": settings.subscription_key,
+                                       "Content-Type": "application/json"}, method="POST")
+            contract["status"] = "submitted"
             response = _post(request, self.timeout, "CHAT")
-            from .provider_capabilities import provider_receipt
-            self.provider_receipt = provider_receipt(self.name, self.model, response.get("model"))
+            reported_model = response.get("model")
             choices = response.get("choices")
             choice = choices[0] if isinstance(choices, list) and choices and isinstance(choices[0], dict) else {}
             reason = choice.get("finish_reason")
@@ -246,7 +340,13 @@ class AzureOpenAIProvider:
                 raise ProviderError("AZURE_CONTENT_FILTERED", "Azure did not return a usable completion.")
             if reason != "stop" or not isinstance(message, dict):
                 raise ProviderError("AZURE_INCOMPLETE", "Azure did not complete the response.")
-            return _parse_object(message.get("content"))
+            parsed = _parse_object(message.get("content"))
+            contract["status"] = "completed"
+            return parsed
         except ProviderError as error:
             logger.warning("azure_chat_failed elapsed_ms=%d code=%s", round((monotonic() - started) * 1000), error.code)
             raise
+        finally:
+            if contract["status"] != "completed":
+                contract["status"] = "failed"
+            self.provider_receipt = provider_receipt(self.name, self.model, reported_model, response_contract=contract)

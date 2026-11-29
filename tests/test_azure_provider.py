@@ -13,6 +13,10 @@ from sfdc_agent.pilot import propose
 from sfdc_agent.providers import ProviderError, create_provider
 
 
+STRICT_SCHEMA = {"type": "object", "properties": {"result": {"type": "string"}},
+                 "required": ["result"], "additionalProperties": False}
+
+
 class AzureProviderTests(unittest.TestCase):
     def setUp(self):
         directory = self.enterContext(tempfile.TemporaryDirectory())
@@ -162,3 +166,117 @@ class AzureProviderTests(unittest.TestCase):
         self.env_file.write_text("malformed line")
         self.assertEqual(create_provider("kiro").name, "kiro")
         self.transport.assert_not_called()
+
+    def strict_settings(self):
+        self.settings.update(RESPONSE_FORMAT="json_schema", STRUCTURED_MODEL="gpt-4.1",
+                             STRUCTURED_MODEL_VERSION="2025-04-14")
+
+    def test_explicit_supported_schema_format_has_request_scoped_receipt(self):
+        self.strict_settings()
+        self.write_settings()
+        self.transport.side_effect = [self.token(), self.completion('{"result":"ok"}')]
+        provider = create_provider("azure")
+        self.transport.assert_not_called()
+        schema = STRICT_SCHEMA
+        provider.complete("Review", {}, schema)
+        body = json.loads(self.transport.call_args.args[0].data)
+        self.assertEqual(body["response_format"], {"type": "json_schema", "json_schema": {
+            "name": "conversion_plan", "strict": True, "schema": schema}})
+        receipt = provider.provider_receipt
+        self.assertTrue(receipt["capabilities"]["strictSchema"])
+        self.assertEqual(receipt["responseContract"]["status"], "completed")
+        self.assertEqual(receipt["responseContract"]["support"], "operator-declared-model-api")
+        self.assertEqual(receipt["responseContract"]["modelSnapshot"], "gpt-4.1@2025-04-14")
+        self.assertEqual(receipt["responseContract"]["semanticValidation"], "not-certified")
+        self.assertNotIn("synthetic-client-secret", json.dumps(receipt))
+        self.assertNotIn("aihub.invalid", json.dumps(receipt))
+
+    def test_default_prompt_mode_never_claims_strict_schema(self):
+        self.write_settings()
+        self.transport.side_effect = [self.token(), self.completion(), self.completion()]
+        provider = create_provider("azure")
+        provider.complete("Review", {}, ScreenPlan.model_json_schema())
+        self.assertNotIn("response_format", json.loads(self.transport.call_args.args[0].data))
+        self.assertFalse(provider.provider_receipt["capabilities"]["strictSchema"])
+        provider.complete_rendered("same rendered text")
+        self.assertEqual(provider.provider_receipt["responseContract"]["entryPoint"], "complete_rendered")
+        self.assertFalse(provider.provider_receipt["responseContract"]["strictSchemaRequested"])
+
+    def test_unproven_model_version_or_api_is_rejected_before_authentication(self):
+        cases = [{"STRUCTURED_MODEL": "unknown-family"}, {"STRUCTURED_MODEL_VERSION": "2099-01-01"},
+                 {"API_VERSION": "2024-07-01-preview"}, {"API_VERSION": "2024-08-01"},
+                 {"API_VERSION": "2024-99-99-preview"}, {"API_VERSION": "2099-01-01-preview"},
+                 {"STRUCTURED_MODEL": ""}]
+        for change in cases:
+            self.strict_settings()
+            original = dict(self.settings)
+            self.settings.update(change)
+            self.write_settings()
+            with self.subTest(change=change), self.assertRaises(ProviderError) as caught:
+                create_provider("azure")
+            self.assertEqual(caught.exception.code, "AZURE_CONFIG_INVALID")
+            self.settings = original
+        self.transport.assert_not_called()
+
+    def test_strict_mode_cannot_silently_downgrade_or_change_deployment(self):
+        self.strict_settings()
+        self.write_settings()
+        provider = create_provider("azure")
+        for run in [lambda: provider.complete_rendered("rendered without explicit schema"),
+                    lambda: provider.complete("Review", {}, {"type": "object"}),
+                    lambda: create_provider("azure", model="another-deployment")]:
+            with self.assertRaises(ProviderError) as caught:
+                run()
+            self.assertEqual(caught.exception.code, "AZURE_CONFIG_INVALID")
+        self.transport.assert_not_called()
+
+    def test_strict_failure_is_not_retried_as_prompt_or_left_as_a_success_receipt(self):
+        self.strict_settings()
+        self.write_settings()
+        self.transport.side_effect = [self.token(), self.completion('{"result":"ok"}'), HTTPError(
+            "https://aihub.invalid", 400, "private-response", {}, io.BytesIO(b"private-payload"))]
+        provider = create_provider("azure")
+        provider.complete("Review", {}, STRICT_SCHEMA)
+        with self.assertRaises(ProviderError) as caught:
+            provider.complete("Review", {}, STRICT_SCHEMA)
+        self.assertEqual(caught.exception.code, "AZURE_CHAT_HTTP_400")
+        self.assertEqual(self.transport.call_count, 3)
+        self.assertEqual(provider.provider_receipt["responseContract"]["status"], "failed")
+        self.assertFalse(provider.provider_receipt["capabilities"]["strictSchema"])
+        self.assertNotIn("private", json.dumps(provider.provider_receipt))
+
+    def test_unsupported_schema_keywords_are_not_silently_removed(self):
+        self.strict_settings()
+        self.write_settings()
+        provider = create_provider("azure")
+        schemas = [ScreenPlan.model_json_schema(),
+                   {**STRICT_SCHEMA, "allOf": []},
+                   {**STRICT_SCHEMA, "properties": {"result": {"type": "string", "minLength": 1}}},
+                   {**STRICT_SCHEMA, "properties": {"result": {"type": "array", "items": {"type": "string"}, "maxItems": 4}}}]
+        for schema in schemas:
+            original = json.dumps(schema, sort_keys=True)
+            with self.assertRaises(ProviderError) as caught:
+                provider.complete("Review", {}, schema)
+            self.assertEqual(caught.exception.code, "AZURE_CONFIG_INVALID")
+            self.assertEqual(json.dumps(schema, sort_keys=True), original)
+        self.transport.assert_not_called()
+
+    def test_schema_property_names_are_not_confused_with_schema_keywords(self):
+        from sfdc_agent.azure_provider import _supported_schema
+        self.assertTrue(_supported_schema({"type": "object", "properties": {"minLength": {"type": "string"}},
+                                           "required": ["minLength"], "additionalProperties": False}))
+        self.assertFalse(_supported_schema({"type": "object", "properties": {str(i): {"type": "string"} for i in range(101)},
+                                           "required": [str(i) for i in range(101)], "additionalProperties": False}))
+
+    def test_token_failure_clears_previous_strict_success_without_a_chat_retry(self):
+        self.strict_settings()
+        self.write_settings()
+        self.transport.side_effect = [self.token(), self.completion('{"result":"ok"}')]
+        provider = create_provider("azure")
+        provider.complete("Review", {}, STRICT_SCHEMA)
+        with patch.object(provider._token, "get", side_effect=ProviderError("AZURE_TOKEN_INVALID", "bounded token failure")):
+            with self.assertRaises(ProviderError):
+                provider.complete("Review", {}, STRICT_SCHEMA)
+        self.assertEqual(self.transport.call_count, 2)
+        self.assertEqual(provider.provider_receipt["responseContract"]["status"], "failed")
+        self.assertFalse(provider.provider_receipt["capabilities"]["strictSchema"])

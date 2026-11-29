@@ -24,12 +24,57 @@ def _hash(value):
     return isinstance(value, str) and _HASH.fullmatch(value) is not None
 
 
+def _validate_direct_render_selection(analysis, captured, reference, render_node):
+    """Admit an unchanged REST root, without inventing wrapper selection authority.
+
+    Node accepts an explicit render ID equal to a directly requested frame and
+    emits no planningSelection in that case. Bind this redundant selector to the
+    saved v2 REST evidence instead of authorizing an arbitrary child or alias.
+    """
+    url = urlsplit(reference)
+    query = parse_qs(url.query, keep_blank_values=True)
+    match = re.match(r'^/(?:design|file)/([A-Za-z0-9]{1,160})(?:/|$)', url.path)
+    nodes = query.get('node-id', [])
+    versions = [*query.get('version-id', []), *query.get('version', [])]
+    source, contract = analysis.get('source'), analysis.get('contract')
+    evidence = analysis.get('sourceEvidence')
+    if (url.scheme != 'https' or url.hostname not in {'figma.com', 'www.figma.com'} or not match
+            or url.username is not None or url.password is not None or url.port not in (None, 443)
+            or len(nodes) != 1 or len(versions) > 1 or not isinstance(render_node, str)
+            or re.fullmatch(r'[0-9]+:[0-9]+', render_node) is None
+            or nodes[0].replace('-', ':') != render_node
+            or not isinstance(source, dict) or not isinstance(contract, dict)
+            or source.get('fileKey') != match[1] or source.get('nodeId') != render_node
+            or 'local' in source and source['local'] is not False
+            or not isinstance(source.get('version'), str)
+            or re.fullmatch(r'[A-Za-z0-9_-]{1,160}', source['version']) is None
+            or source['version'].startswith(('local-', 'mcp-snapshot:'))
+            or contract.get('actualAcquisition') != 'REST' or captured.get('actualAcquisition') != 'REST'
+            or not isinstance(evidence, dict) or type(evidence.get('schemaVersion')) is not int
+            or evidence['schemaVersion'] != 2):
+        raise _invalid()
+    identity, provenance = evidence.get('identity'), evidence.get('provenance')
+    if (not isinstance(identity, dict) or not isinstance(provenance, dict)
+            or provenance.get('kind') != 'figma-rest' or provenance.get('remoteRevisionLinked') is not True
+            or identity.get('fileKey') != match[1] or identity.get('nodeId') != render_node
+            or identity.get('actualRevision') != source['version']
+            or identity.get('requestedRevision') != (versions[0] if versions else None)
+            or versions and versions[0] != source['version']):
+        raise _invalid()
+    for evidence_field, contract_field in (('rawSnapshotSha256', 'sourceDigest'), ('sceneSha256', 'sceneSha256')):
+        digest = evidence.get(evidence_field)
+        if not _hash(digest) or digest != contract.get(contract_field) or digest != captured.get(contract_field):
+            raise _invalid()
+
+
 def validate_planning_selection(analysis, captured, reference, render_node=None):
     selection = analysis.get('planningSelection')
     contract = analysis.get('contract', {})
     if selection is None:
-        if 'planningSelection' in analysis or 'planningSelectionSha256' in contract or 'planningSelectionSha256' in captured or render_node is not None:
+        if 'planningSelection' in analysis or 'planningSelectionSha256' in contract or 'planningSelectionSha256' in captured:
             raise _invalid()
+        if render_node is not None:
+            _validate_direct_render_selection(analysis, captured, reference, render_node)
         return None
     fields = {'schemaVersion', 'requestedNodeId', 'planningRootId', 'renderNodeId', 'sourceVersion',
               'planningSourceSha256', 'renderSourceSha256', 'evidenceSha256'}

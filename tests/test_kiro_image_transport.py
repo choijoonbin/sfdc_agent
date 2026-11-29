@@ -10,7 +10,8 @@ from unittest.mock import patch
 
 from sfdc_agent.kiro_headless import HeadlessKiroSession, SessionError, parse_output
 from sfdc_agent.kiro_image_guard import guard_image_read
-from sfdc_agent.kiro_image_transport import AGENT_NAME, prepare_image_workspace, verify_image_delivery
+from sfdc_agent.kiro_image_transport import (AGENT_NAME, IMAGE_DELIVERY_REASONS, IMAGE_DELIVERY_STAGE,
+                                           ImageDeliveryFailure, prepare_image_workspace, verify_image_delivery)
 from image_input_fixtures import event, stream, terminal, validated_image
 
 
@@ -66,8 +67,9 @@ class ImageAuthorityTests(unittest.TestCase):
             guard_image_read(self.transport.manifest, self.hook_event())
 
     def test_complete_read_requires_stream_and_matching_private_pre_post_receipts(self):
-        with self.assertRaises(OSError):
+        with self.assertRaises(ImageDeliveryFailure) as missing:
             verify_image_delivery(self.response(), self.transport)
+        self.assertEqual(missing.exception.reason, "authority-unavailable")
         self.authorize()
         filtered, receipt = verify_image_delivery(self.response(), self.transport)
         self.assertEqual(parse_output(filtered)["toolCalls"], [])
@@ -89,12 +91,54 @@ class ImageAuthorityTests(unittest.TestCase):
             with self.subTest(output=len(output)), self.assertRaises(ValueError):
                 verify_image_delivery(output, self.transport)
 
+    def test_safe_reasons_identify_stream_predicates_without_retaining_payloads(self):
+        self.authorize()
+        content = event("agent_message_chunk", content={"type": "text", "text": "private fixture text"})
+        examples = {
+            "invalid-event": b'{"data": "private fixture text"}\n',
+            "missing-read": stream(content, terminal()),
+            "incomplete-read": stream(event("tool_call", toolCallId="one-image"), content, terminal()),
+            "duplicate-read": self.response() + stream(event("tool_call", toolCallId="second-image")),
+            "tool-failed": stream(event("tool_call", toolCallId="one-image", status="failed"), terminal()),
+            "session-invalid": self.response() + stream({"type": "message", "data": {"sessionId": "other-session"}}),
+            "authority-mismatch": self.response().replace(b"fixture-session", b"different-session"),
+        }
+        for reason, output in examples.items():
+            with self.subTest(reason=reason), self.assertRaises(ImageDeliveryFailure) as raised:
+                verify_image_delivery(output, self.transport)
+            error = raised.exception
+            self.assertEqual(error.reason, reason)
+            self.assertEqual(error.receipt(), {"schemaVersion": 1, "status": "failed",
+                                             "stage": IMAGE_DELIVERY_STAGE, "reason": reason})
+            self.assertNotIn("private fixture text", str(error))
+            self.assertNotIn(self.directory, json.dumps(error.receipt()))
+        with self.assertRaises(ValueError):
+            ImageDeliveryFailure("private fixture text")
+        self.assertEqual(len(IMAGE_DELIVERY_REASONS), 11)
+
+    def test_invalid_authority_and_changed_reference_have_separate_safe_reasons(self):
+        self.authorize()
+        pre = self.transport.manifest.with_name("image-read-PreToolUse.json")
+        original = pre.read_bytes()
+        pre.write_bytes(b'{"private fixture text":')
+        with self.assertRaises(ImageDeliveryFailure) as invalid:
+            verify_image_delivery(self.response(), self.transport)
+        self.assertEqual(invalid.exception.reason, "authority-invalid")
+        pre.write_bytes(original)
+        image = self.transport.workspace / "reference.png"
+        image.chmod(0o600)
+        image.write_bytes(b"private fixture text")
+        image.chmod(0o400)
+        with self.assertRaises(ImageDeliveryFailure) as changed:
+            verify_image_delivery(self.response(), self.transport)
+        self.assertEqual(changed.exception.reason, "image-changed")
+
 
 KEY = "ksk_synthetic_image_fixture_only"
 
 
 class HeadlessImageTests(unittest.IsolatedAsyncioTestCase):
-    def fake_cli(self, *, skip_read=False, wait=False):
+    def fake_cli(self, *, skip_read=False, wait=False, content=False, final_text="{}"):
         directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
         executable = directory / "fixture-cli"
         executable.write_text(f"#!{sys.executable}\n" + dedent(f'''\
@@ -132,8 +176,11 @@ class HeadlessImageTests(unittest.IsolatedAsyncioTestCase):
                         'sessionUpdate':'tool_call_update','toolCallId':'one-image','status':'completed'}}}}}}]
             else:
                 assert profile['tools'] == []
+            if {content!r}:
+                events.append({{'type':'sessionUpdate','data':{{'sessionId':'fixture-session','update':{{
+                    'sessionUpdate':'agent_message_chunk','content':{{'type':'text','text':'private fixture text'}}}}}}}})
             events.append({{'type':'runFinished','data':{{'sessionId':'fixture-session','status':'success',
-                'stopReason':'end_turn','finalText':'{{}}','finalTextTruncated':False}}}})
+                'stopReason':'end_turn','finalText':{final_text!r},'finalTextTruncated':False}}}})
             for event in events: print(json.dumps(event))
             '''))
         executable.chmod(0o700)
@@ -167,9 +214,63 @@ class HeadlessImageTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(SessionError) as error:
                 await session.call("prompt", {"text": "fixture domain request", "image": validated_image()}, timeout=8)
             self.assertEqual(error.exception.code, "KIRO_HEADLESS_INCOMPLETE")
+            expected = {"schemaVersion": 1, "status": "failed", "stage": IMAGE_DELIVERY_STAGE,
+                        "reason": "missing-read"}
+            self.assertEqual(error.exception.image_delivery_validation, expected)
+            self.assertEqual(session.provider_receipt["imageDeliveryValidation"], expected)
             self.assertNotIn("imageInput", session.provider_receipt)
             self.assertFalse(session.provider_receipt["capabilities"]["images"])
             self.assertFalse(Path((directory / "image-workspace").read_text()).exists())
+        finally:
+            await session.close()
+
+    async def test_content_observed_with_zero_parsed_events_is_the_image_gate_boundary(self):
+        self.fake_cli(skip_read=True, content=True)
+        session = HeadlessKiroSession(KEY, purpose="screen")
+        try:
+            with self.assertLogs("sfdc_agent.kiro_headless", level="WARNING") as logs:
+                with self.assertRaises(SessionError) as error:
+                    await session.call("prompt", {"text": "fixture domain request", "image": validated_image()}, timeout=8)
+            self.assertEqual(error.exception.image_delivery_validation["reason"], "missing-read")
+            self.assertEqual(session.provider_receipt["performance"]["firstContentStatus"], "observed")
+            diagnostic = json.loads(logs.records[0].getMessage().split("Kiro headless failure ", 1)[1])
+            self.assertEqual(diagnostic["stage"], IMAGE_DELIVERY_STAGE)
+            self.assertEqual(diagnostic["reason"], "missing-read")
+            self.assertEqual(diagnostic["parsed_events"], 0)
+            self.assertNotIn("private fixture text", " ".join(logs.output))
+            self.assertNotIn(KEY, " ".join(logs.output))
+        finally:
+            await session.close()
+
+    async def test_verified_image_evidence_survives_a_later_incomplete_text_result(self):
+        self.fake_cli(final_text="")
+        session = HeadlessKiroSession(KEY, purpose="screen")
+        try:
+            with self.assertLogs("sfdc_agent.kiro_headless", level="WARNING") as logs:
+                with self.assertRaises(SessionError) as error:
+                    await session.call("prompt", {"text": "fixture domain request", "image": validated_image()}, timeout=8)
+            self.assertEqual(error.exception.code, "KIRO_HEADLESS_INCOMPLETE")
+            self.assertFalse(hasattr(error.exception, "image_delivery_validation"))
+            self.assertEqual(session.provider_receipt["imageInput"]["status"], "read-verified")
+            self.assertNotIn("imageDeliveryValidation", session.provider_receipt)
+            diagnostic = json.loads(logs.records[0].getMessage().split("Kiro headless failure ", 1)[1])
+            self.assertEqual(diagnostic["stage"], "parse")
+            self.assertNotIn("reason", diagnostic)
+            self.assertGreater(diagnostic["parsed_events"], 0)
+        finally:
+            await session.close()
+
+    async def test_unexpected_verifier_error_is_bounded_and_does_not_expose_the_message(self):
+        self.fake_cli()
+        session = HeadlessKiroSession(KEY, purpose="screen")
+        try:
+            with patch("sfdc_agent.kiro_headless.verify_image_delivery", side_effect=ValueError("private fixture text")):
+                with self.assertLogs("sfdc_agent.kiro_headless", level="WARNING") as logs:
+                    with self.assertRaises(SessionError) as error:
+                        await session.call("prompt", {"text": "fixture domain request", "image": validated_image()}, timeout=8)
+            self.assertEqual(error.exception.image_delivery_validation["reason"], "validation-error")
+            self.assertNotIn("private fixture text", str(error.exception))
+            self.assertNotIn("private fixture text", " ".join(logs.output))
         finally:
             await session.close()
 
