@@ -98,7 +98,6 @@ class ImageAuthorityTests(unittest.TestCase):
             "invalid-event": b'{"data": "private fixture text"}\n',
             "missing-read": stream(content, terminal()),
             "incomplete-read": stream(event("tool_call", toolCallId="one-image"), content, terminal()),
-            "duplicate-read": self.response() + stream(event("tool_call", toolCallId="second-image")),
             "tool-failed": stream(event("tool_call", toolCallId="one-image", status="failed"), terminal()),
             "session-invalid": self.response() + stream({"type": "message", "data": {"sessionId": "other-session"}}),
             "authority-mismatch": self.response().replace(b"fixture-session", b"different-session"),
@@ -115,6 +114,24 @@ class ImageAuthorityTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             ImageDeliveryFailure("private fixture text")
         self.assertEqual(len(IMAGE_DELIVERY_REASONS), 11)
+
+    def test_duplicate_read_records_distinct_calls_without_certifying_the_second_tool(self):
+        self.authorize()
+        output = stream(event("tool_call", toolCallId="first-private-id"),
+                        event("tool_call_update", toolCallId="first-private-id", status="completed"),
+                        event("tool_call_update", toolCallId="first-private-id", status="completed"),
+                        event("tool_call", toolCallId="second-private-id"),
+                        event("tool_call_update", toolCallId="second-private-id", status="failed"),
+                        terminal())
+        with self.assertRaises(ImageDeliveryFailure) as duplicate:
+            verify_image_delivery(output, self.transport)
+        receipt = duplicate.exception.receipt()
+        self.assertEqual(receipt, {"schemaVersion": 1, "status": "failed", "stage": IMAGE_DELIVERY_STAGE,
+                                   "reason": "duplicate-read", "toolObservation": {"observedCalls": 2,
+                                       "reportedCompleted": 1, "reportedFailedOrCancelled": 1,
+                                       "matchingHookReceiptPair": True}})
+        self.assertNotIn("private-id", json.dumps(receipt))
+        self.assertNotIn(self.directory, json.dumps(receipt))
 
     def test_invalid_authority_and_changed_reference_have_separate_safe_reasons(self):
         self.authorize()

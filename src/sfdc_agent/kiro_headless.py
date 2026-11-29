@@ -425,6 +425,8 @@ class HeadlessKiroSession:
                 code = error.code if error.code in _FAILURE_CODES else "KIRO_SESSION_FAILED"
                 image_failure = getattr(error, "image_delivery_validation", None)
                 safe_reason = {"reason": image_failure["reason"]} if image_failure is not None else {}
+                if image_failure is not None and "toolObservation" in image_failure:
+                    safe_reason["toolObservation"] = image_failure["toolObservation"]
                 # Unreturned measurements stay null. Never retain CLI text or exception messages.
                 logger.warning("Kiro headless failure %s", json.dumps({"stage": stage, "code": code, **safe_reason, **diagnostics}))
                 from .kiro_readiness import record_auth_failure

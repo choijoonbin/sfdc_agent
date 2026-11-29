@@ -29,15 +29,28 @@ IMAGE_DELIVERY_REASONS = frozenset({
 class ImageDeliveryFailure(ValueError):
     """Safe classification only; never retain CLI events or hook contents."""
 
-    def __init__(self, reason):
+    def __init__(self, reason, *, observed_calls=None, reported_completed=None,
+                 reported_failed=None, matching_hook_receipt_pair=None):
         if reason not in IMAGE_DELIVERY_REASONS:
             raise ValueError("Unknown image delivery failure classification.")
         super().__init__("The immutable reference image delivery was not verified.")
         self.reason = reason
+        self.observed_calls = observed_calls
+        self.reported_completed = reported_completed
+        self.reported_failed = reported_failed
+        self.matching_hook_receipt_pair = matching_hook_receipt_pair
 
     def receipt(self):
-        return {"schemaVersion": 1, "status": "failed", "stage": IMAGE_DELIVERY_STAGE,
-                "reason": self.reason}
+        receipt = {"schemaVersion": 1, "status": "failed", "stage": IMAGE_DELIVERY_STAGE,
+                   "reason": self.reason}
+        if self.reason == "duplicate-read" and self.observed_calls is not None:
+            receipt["toolObservation"] = {
+                "observedCalls": self.observed_calls,
+                "reportedCompleted": self.reported_completed,
+                "reportedFailedOrCancelled": self.reported_failed,
+                "matchingHookReceiptPair": self.matching_hook_receipt_pair,
+            }
+        return receipt
 
 
 @dataclass(frozen=True)
@@ -97,9 +110,23 @@ def _write_private(path, value):
         json.dump(value, stream, sort_keys=True)
 
 
+def _verify_hook_receipts(transport: ImageTransport, session: str) -> None:
+    try:
+        pre, post = read_image_authority_receipts(transport.manifest)
+    except OSError:
+        raise ImageDeliveryFailure("authority-unavailable") from None
+    except (ValueError, KeyError, TypeError, UnicodeError, RecursionError):
+        raise ImageDeliveryFailure("authority-invalid") from None
+    expected_session = hashlib.sha256(session.encode()).hexdigest()
+    for record, phase in ((pre, "PreToolUse"), (post, "PostToolUse")):
+        if record != {"phase": phase, "tool": "read_file", "sha256": transport.image.binding.sha256,
+                      "sessionSha256": expected_session}:
+            raise ImageDeliveryFailure("authority-mismatch")
+
+
 def verify_image_delivery(body: bytes, transport: ImageTransport) -> tuple[bytes, dict]:
     """Retain no tool payloads. Identity comes from enforced hooks, not titles."""
-    ids, completed, sessions, filtered = set(), set(), set(), []
+    ids, completed, failed, sessions, filtered = set(), set(), set(), set(), []
     for line in body.splitlines():
         if not line.strip():
             continue
@@ -120,31 +147,34 @@ def verify_image_delivery(body: bytes, transport: ImageTransport) -> tuple[bytes
             if not isinstance(identity, str) or not identity:
                 raise ImageDeliveryFailure("invalid-event")
             ids.add(identity)
-            if len(ids) > 1:
-                raise ImageDeliveryFailure("duplicate-read")
             if update.get("status") in {"failed", "cancelled"}:
-                raise ImageDeliveryFailure("tool-failed")
+                failed.add(identity)
             if update.get("status") == "completed":
                 completed.add(identity)
             continue
         filtered.append(line)
     if not ids:
         raise ImageDeliveryFailure("missing-read")
+    if len(ids) > 1:
+        matching_pair = None
+        if len(sessions) == 1:
+            try:
+                _verify_hook_receipts(transport, next(iter(sessions)))
+                matching_pair = True
+            except ImageDeliveryFailure:
+                matching_pair = False
+        # Stream statuses are observations. A matching pair proves neither
+        # authorization nor successful completion of the additional invocation.
+        raise ImageDeliveryFailure("duplicate-read", observed_calls=len(ids),
+                                   reported_completed=len(completed), reported_failed=len(failed),
+                                   matching_hook_receipt_pair=matching_pair)
+    if failed:
+        raise ImageDeliveryFailure("tool-failed")
     if completed != ids:
         raise ImageDeliveryFailure("incomplete-read")
     if len(sessions) != 1:
         raise ImageDeliveryFailure("session-invalid")
-    try:
-        pre, post = read_image_authority_receipts(transport.manifest)
-    except OSError:
-        raise ImageDeliveryFailure("authority-unavailable") from None
-    except (ValueError, KeyError, TypeError, UnicodeError, RecursionError):
-        raise ImageDeliveryFailure("authority-invalid") from None
-    expected_session = hashlib.sha256(next(iter(sessions)).encode()).hexdigest()
-    for record, phase in ((pre, "PreToolUse"), (post, "PostToolUse")):
-        if record != {"phase": phase, "tool": "read_file", "sha256": transport.image.binding.sha256,
-                      "sessionSha256": expected_session}:
-            raise ImageDeliveryFailure("authority-mismatch")
+    _verify_hook_receipts(transport, next(iter(sessions)))
     try:
         verify_image_file({"imagePath": str(transport.workspace / "reference.png"),
                            "sha256": transport.image.binding.sha256, "bytes": transport.image.binding.bytes})
