@@ -198,7 +198,9 @@ const raw = Buffer.from(JSON.stringify({analysis,input:{request,plan:'opaque-pro
         self.assertEqual(body['status'], 'COMPLETED')
 
     async def test_compile_failure_packet_keeps_its_existing_specific_code(self):
-        for code in ['KIRO_LWC_COMPILE', 'KIRO_INVALID_LWC_TEMPLATE', 'KIRO_INVALID_LWC_JS']:
+        for code in ['KIRO_LWC_COMPILE', 'KIRO_INVALID_LWC_TEMPLATE', 'KIRO_INVALID_LWC_CSS', 'KIRO_INVALID_LWC_JS',
+                     'NOVA_GENERATED_JS_INVALID', 'NOVA_MODULE_IMPORT_UNVERIFIED',
+                     'KIRO_INVALID_NOVA_PROPERTY', 'MISSING_COMPONENT_SOURCE']:
             diagnostic = {'schemaVersion': 1, 'code': code, 'stage': 'generation'}
             self.write_runner('process.stdout.write(' + repr(packet(diagnostic).decode()) + ');process.exitCode=1;')
             status, body, _ = await self.request(fixtures.GENERATION)

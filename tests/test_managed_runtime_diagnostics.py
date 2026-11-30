@@ -7,6 +7,7 @@ import tempfile
 import unittest
 
 from sfdc_agent.managed_runtime import IncompleteExecution, run_process
+from sfdc_agent.execution_diagnostics import WorkerExecutionFailure
 
 
 LOGGER = 'sfdc_agent.managed_runtime'
@@ -59,6 +60,19 @@ class WorkerStderrTests(unittest.IsolatedAsyncioTestCase):
                                "process.stdout.write('unchanged-protocol');")
         with self.assertNoLogs(LOGGER, level='WARNING'):
             self.assertEqual(await self.run_worker(), b'unchanged-protocol')
+
+    async def test_validated_worker_output_is_the_authority_for_logged_stage_and_code(self):
+        diagnostic = {'schemaVersion': 1, 'code': 'MISSING_COMPONENT_SOURCE', 'stage': 'generation'}
+        packet = json.dumps({'protocolVersion': 1, 'status': 'FAILED', 'error': diagnostic})
+        self.runner.write_text('process.stdout.write(' + json.dumps(packet) + ');'
+                               'process.stderr.write("untrusted-provider-text");process.exitCode=2;')
+        with self.assertLogs(LOGGER, level='WARNING') as captured:
+            with self.assertRaises(WorkerExecutionFailure) as failure:
+                await self.run_worker()
+        self.assertEqual(failure.exception.diagnostic, diagnostic)
+        self.assertEqual([record.getMessage() for record in captured.records], [
+            'Managed worker failed code=MISSING_COMPONENT_SOURCE stage=generation '
+            f'exit_code=2 stdout_bytes={len(packet)}'])
 
     @unittest.skipUnless(os.name == 'posix', 'The existing process-group cleanup contract requires POSIX.')
     async def test_timeout_and_cancellation_reap_workers_with_stderr_pressure(self):

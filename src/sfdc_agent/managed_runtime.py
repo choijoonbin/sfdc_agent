@@ -140,10 +140,12 @@ async def run_process(binary: str, runner: Path, scratch: str, timeout: int, pay
             _, output, stderr_code = await asyncio.gather(*tasks)
             exit_code = await process.wait()
         if exit_code != 0:
-            logger.warning('Managed worker failed code=%s exit_code=%s stdout_bytes=%s', stderr_code, exit_code, len(output))
             diagnostic = decode_worker_failure(output)
             if diagnostic is not None:
+                logger.warning('Managed worker failed code=%s stage=%s exit_code=%s stdout_bytes=%s',
+                               diagnostic['code'], diagnostic['stage'], exit_code, len(output))
                 raise WorkerExecutionFailure(diagnostic)
+            logger.warning('Managed worker failed code=%s exit_code=%s stdout_bytes=%s', stderr_code, exit_code, len(output))
             raise IncompleteExecution
         finished = True
         return output
