@@ -21,7 +21,10 @@ def packet(value=DIAGNOSTIC):
 
 class DiagnosticContractTests(unittest.TestCase):
     def test_reference_handoff_and_bundle_validation_keep_safe_specific_stages(self):
-        for code, stage in [('SOURCE_REFERENCE_CHANGED', 'output-validation'),
+        for code, stage in [('KIRO_IMAGE_DELIVERY_UNVERIFIED', 'provider-input'),
+                            ('KIRO_HEADLESS_INVALID', 'provider-response'),
+                            ('KIRO_HEADLESS_INCOMPLETE', 'provider-response'),
+                            ('SOURCE_REFERENCE_CHANGED', 'output-validation'),
                             ('KIRO_INVALID_BUNDLE', 'generation'), ('KIRO_INVALID_LWC_TEMPLATE', 'generation'),
                             ('KIRO_INVALID_LWC_CSS', 'generation'), ('KIRO_INVALID_LWC_JS', 'generation'),
                             ('KIRO_INVALID_NOVA_BINDING', 'generation'), ('KIRO_INVALID_NOVA_EVENT', 'generation'),

@@ -230,7 +230,7 @@ class HeadlessImageTests(unittest.IsolatedAsyncioTestCase):
         try:
             with self.assertRaises(SessionError) as error:
                 await session.call("prompt", {"text": "fixture domain request", "image": validated_image()}, timeout=8)
-            self.assertEqual(error.exception.code, "KIRO_HEADLESS_INCOMPLETE")
+            self.assertEqual(error.exception.code, "KIRO_IMAGE_DELIVERY_UNVERIFIED")
             expected = {"schemaVersion": 1, "status": "failed", "stage": IMAGE_DELIVERY_STAGE,
                         "reason": "missing-read"}
             self.assertEqual(error.exception.image_delivery_validation, expected)

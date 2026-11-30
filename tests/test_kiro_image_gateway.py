@@ -116,7 +116,7 @@ class GatewayImageTests(unittest.IsolatedAsyncioTestCase):
             opened = await self.open(session)
             with self.assertRaises(SessionError) as error:
                 await prompt_session(request(image_payload()), opened["id"])
-            self.assertEqual(error.exception.code, "KIRO_HEADLESS_INCOMPLETE")
+            self.assertEqual(error.exception.code, "KIRO_IMAGE_DELIVERY_UNVERIFIED")
             self.assertEqual(len(session.calls), 1)
 
 

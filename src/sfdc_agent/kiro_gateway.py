@@ -306,7 +306,7 @@ async def prompt_session(request: Request, session_id: str):
         delivery = receipt.get("imageInput")
         if (not isinstance(delivery, dict) or delivery.get("status") != "read-verified"
                 or delivery.get("reference") != image.receipt() or delivery.get("completedReads") != 1):
-            raise SessionError("KIRO_HEADLESS_INCOMPLETE", "원본 PNG 입력의 전달 완료 기록을 확인하지 못했습니다.")
+            raise SessionError("KIRO_IMAGE_DELIVERY_UNVERIFIED", "원본 PNG 입력의 전달 완료 기록을 확인하지 못했습니다.")
     receipt = {**receipt, 'gatewayPerformance': {'schemaVersion': 1, 'projectionMs': projection_ms,
         'promptBuildMs': build_ms, 'sessionCallMs': max(0, round((monotonic() - started) * 1000))}}
     if prepared.prompt_context is not None:

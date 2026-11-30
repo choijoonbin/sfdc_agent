@@ -37,7 +37,7 @@ _KIRO_ENVIRONMENT = {
 logger = logging.getLogger(__name__)
 _FAILURE_CODES = frozenset({
     "KIRO_UNAVAILABLE", "KIRO_KEY_AUTH_REQUIRED", "KIRO_HEADLESS_FAILED", "KIRO_HEADLESS_INVALID",
-    "KIRO_HEADLESS_INCOMPLETE", "KIRO_HEADLESS_TOOL_CALL", "KIRO_OUTPUT_TOO_LARGE", "KIRO_TIMEOUT",
+    "KIRO_HEADLESS_INCOMPLETE", "KIRO_IMAGE_DELIVERY_UNVERIFIED", "KIRO_HEADLESS_TOOL_CALL", "KIRO_OUTPUT_TOO_LARGE", "KIRO_TIMEOUT",
     "KIRO_PROCESS_CLEANUP_FAILED", "KIRO_WORKSPACE_CLEANUP_FAILED",
 })
 
@@ -404,7 +404,7 @@ class HeadlessKiroSession:
                 except (ValueError, KeyError, TypeError, OSError, UnicodeError, RecursionError) as error:
                     failure = error if isinstance(error, ImageDeliveryFailure) else ImageDeliveryFailure("validation-error")
                     self.provider_receipt["imageDeliveryValidation"] = failure.receipt()
-                    raise SessionError("KIRO_HEADLESS_INCOMPLETE", "원본 PNG가 모델 작업에 실제 전달됐는지 확인하지 못했습니다.",
+                    raise SessionError("KIRO_IMAGE_DELIVERY_UNVERIFIED", "원본 PNG가 모델 작업에 실제 전달됐는지 확인하지 못했습니다.",
                                        image_delivery_failure=failure) from None
                 image_receipt["transportPromptSha256"] = hashlib.sha256(transport_prompt.encode()).hexdigest()
                 self.provider_receipt["imageInput"] = image_receipt
