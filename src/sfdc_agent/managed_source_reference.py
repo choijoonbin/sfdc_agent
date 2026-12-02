@@ -1,7 +1,6 @@
 """Bounded service-only approval of an explicitly pinned official Figma export."""
 
 import asyncio
-import os
 import tempfile
 from uuid import UUID
 
@@ -24,7 +23,7 @@ from .managed_http import (
 from .config import engine_root
 from .managed_http import authorize_request as _authorize
 from .managed_figma_connections import FigmaConnectionProof, arguments as figma_arguments
-from .managed_figma_scope import require_figma_scope
+from .managed_figma_scope import remote_figma_environment, require_figma_scope
 from .strict_json import decode_json as _decode_json, encode_json as _encode_json
 
 router = APIRouter(prefix="/internal/v1", include_in_schema=False)
@@ -44,14 +43,15 @@ class Approval(BaseModel):
 
 
 async def _approve(payload):
-    require_figma_scope(payload.executionScope, **figma_arguments(payload, "REFERENCE"))
+    authorization = figma_arguments(payload, "REFERENCE")
+    environment = remote_figma_environment(payload.executionScope, **authorization)
     binary, _, _ = _runner_configuration()
     runner = (engine_root() / "nextbss/server/managed-source-reference.mjs").resolve(strict=True)
     with tempfile.TemporaryDirectory(prefix="sfdc-source-reference-") as scratch:
         output = await _run_process(binary, runner, scratch, 90,
             _encode_json(payload.model_dump(mode="json", exclude={"figmaConnection"})),
-            {"FIGMA_PLAN_ACCESS_TOKEN": os.environ.get("FIGMA_PLAN_ACCESS_TOKEN", "")}, output_limit=23 * 1024 * 1024)
-    require_figma_scope(payload.executionScope, **figma_arguments(payload, "REFERENCE"))
+            environment, output_limit=23 * 1024 * 1024)
+    require_figma_scope(payload.executionScope, **authorization)
     if len(output) > 23 * 1024 * 1024:
         raise IncompleteExecution
     response = _decode_json(output)
@@ -60,7 +60,8 @@ async def _approve(payload):
     if "code" in response:
         code = response.get("code")
         allowed = {"FIGMA_PLAN_TOKEN_REQUIRED", "FIGMA_TOKEN_REQUIRED", "FIGMA_RATE_LIMITED", "FIGMA_RATE_LIMIT",
-            "FIGMA_IMAGE_VERSION_REQUIRED", "FIGMA_SOURCE_MISMATCH", "FIGMA_IMAGE_SIZE_MISMATCH"}
+            "FIGMA_IMAGE_VERSION_REQUIRED", "FIGMA_SOURCE_MISMATCH", "FIGMA_IMAGE_SIZE_MISMATCH",
+            "FIGMA_FRAME_REQUIRED", "SCREEN_SCOPE_SELECTION_REQUIRED", "FIGMA_ACCESS_DENIED"}
         code = code if code in allowed else "FIGMA_REFERENCE_UNAVAILABLE"
         rate_limited = code in {"FIGMA_RATE_LIMITED", "FIGMA_RATE_LIMIT"}
         if rate_limited:
@@ -68,6 +69,8 @@ async def _approve(payload):
             seconds = seconds if type(seconds) is int and 1 <= seconds <= 3600 else 60
             return JSONResponse({"code": "FIGMA_RATE_LIMITED", "retryAfterSeconds": seconds},
                 status_code=429, headers={"Retry-After": str(seconds)})
+        if code == "FIGMA_ACCESS_DENIED":
+            return JSONResponse({"code": code}, status_code=403)
         return JSONResponse({"code": code}, status_code=503 if code.endswith("TOKEN_REQUIRED") else 422)
     result = response.get("result")
     if not isinstance(result, dict) or result.get("provenance") != "OFFICIAL_FIGMA_EXPORT":

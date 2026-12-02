@@ -74,6 +74,9 @@ class ManagedSourceReferenceTests(unittest.IsolatedAsyncioTestCase):
     async def test_known_provider_errors_are_bounded_and_unknown_details_are_private(self):
         for output, status, public in [({'code': 'FIGMA_PLAN_TOKEN_REQUIRED'}, 503, {'code': 'FIGMA_PLAN_TOKEN_REQUIRED'}),
                 ({'code': 'FIGMA_RATE_LIMIT', 'retryAfterSeconds': 10}, 429, {'code': 'FIGMA_RATE_LIMITED', 'retryAfterSeconds': 10}),
+                ({'code': 'FIGMA_FRAME_REQUIRED'}, 422, {'code': 'FIGMA_FRAME_REQUIRED'}),
+                ({'code': 'SCREEN_SCOPE_SELECTION_REQUIRED'}, 422, {'code': 'SCREEN_SCOPE_SELECTION_REQUIRED'}),
+                ({'code': 'FIGMA_ACCESS_DENIED', 'detail': 'private provider detail'}, 403, {'code': 'FIGMA_ACCESS_DENIED'}),
                 ({'code': 'PRIVATE_PATH_SECRET', 'detail': '/private/secret'}, 422, {'code': 'FIGMA_REFERENCE_UNAVAILABLE'})]:
             with patch('sfdc_agent.managed_source_reference._run_process', AsyncMock(return_value=json.dumps(output).encode())):
                 response = await approve_source_reference(self.request()[0])

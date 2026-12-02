@@ -3,15 +3,16 @@ from hashlib import sha256
 import hmac
 import json
 import os
+from pathlib import Path
 from time import time
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 from uuid import uuid4
 import unittest
 
 from pydantic import ValidationError
 from sfdc_agent.managed_figma_connections import FigmaConnectionProof, arguments, request_context
-from sfdc_agent.managed_figma_scope import FigmaProviderScopeError, require_figma_scope
+from sfdc_agent.managed_figma_scope import FigmaProviderScopeError, remote_figma_environment, require_figma_scope
 from sfdc_agent.managed_contracts import ExecutionRequest
 from sfdc_agent.server_runtime import _organization_scope_request
 from sfdc_agent.server_runtime import ServerCapabilityBoundary
@@ -133,6 +134,48 @@ class SharedFigmaExecutionTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((await self.request(payload,authorization='Bearer '+KEY,fresh=False))[0],403)
             payload['figmaConnection']=signed(payload,'EXECUTION')
             self.assertEqual((await self.request(payload,authorization='Bearer '+KEY,fresh=False))[0],200)
+
+    async def test_shared_reference_requires_the_service_bearer_and_the_exact_unexpired_reference_proof(self):
+        root = Path(self.directory)
+        runner = root / 'nextbss/server/managed-source-reference.mjs'
+        runner.parent.mkdir(parents=True)
+        runner.write_text('trusted fixture')
+        path = '/internal/v1/source-reference'
+        bearer = 'Bearer ' + KEY
+        payload = {'reference': fixtures.EXECUTION['sourceReference'] + '?node-id=1-2&version-id=123',
+                   'executionScope': {key: SHARED[key] for key in ('tenantId', 'workspaceId')}}
+        proof = signed(payload, 'REFERENCE')
+        payload['figmaConnection'] = proof
+        tampered = {**payload, 'reference': payload['reference'].replace('1-2', '1-3')}
+        result = {'provenance': 'OFFICIAL_FIGMA_EXPORT'}
+        output = json.dumps({'result': result}).encode()
+        now = proof['issuedAtEpochSeconds']
+        disabled = {'worker': {'scope': OWNER}, 'capabilities': {'figmaRest': False, 'kiroHeadless': True, 'visualCapture': True}}
+
+        def expire_proof(*_args, **_kwargs):
+            clock.return_value = proof['expiresAtEpochSeconds']
+            return output
+
+        with patch('sfdc_agent.managed_figma_connections.time', return_value=now) as clock, \
+                patch('sfdc_agent.managed_source_reference.engine_root', return_value=root), \
+                patch('sfdc_agent.managed_source_reference._run_process', AsyncMock(return_value=output)) as process, \
+                patch('sfdc_agent.managed_source_reference.remote_figma_environment', wraps=remote_figma_environment) as credentials:
+            self.assertEqual((await self.request(payload, path=path, authorization=None))[0], 401)
+            self.assertEqual((await self.request(tampered, path=path, authorization=bearer))[:2],
+                             (403, {'code': 'FIGMA_PROVIDER_SCOPE_FORBIDDEN'}))
+            with patch.object(fixtures, 'app', ServerCapabilityBoundary(fixtures.app, disabled)):
+                status, response, _ = await self.request(payload, path=path, authorization=bearer)
+            self.assertEqual((status, response['error']['code']), (503, 'FIGMA_REST_SERVER_DISABLED'))
+            credentials.assert_not_called()
+            process.assert_not_awaited()
+
+            self.assertEqual((await self.request(payload, path=path, authorization=bearer))[:2], (200, result))
+            self.assertEqual(process.call_args.args[5], {'FIGMA_ACCESS_TOKEN': 'explicit-figma-test-token'})
+            self.assertNotIn('figmaConnection', json.loads(process.call_args.args[4]))
+
+            process.side_effect = expire_proof
+            self.assertEqual((await self.request(payload, path=path, authorization=bearer))[:2],
+                             (403, {'code': 'FIGMA_PROVIDER_SCOPE_FORBIDDEN'}))
 
 
 if __name__ == '__main__':

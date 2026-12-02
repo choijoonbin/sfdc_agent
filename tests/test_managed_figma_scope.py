@@ -80,10 +80,17 @@ class ManagedFigmaScopeTests(unittest.IsolatedAsyncioTestCase):
         with patch('sfdc_agent.managed_execution._run_process', process):
             self.assertEqual((await self.request({'sourceReference': self.remote, 'executionScope': A}, path='/internal/v1/source-discovery'))[0], 200)
         self.assertEqual(process.call_args.args[5], {'FIGMA_ACCESS_TOKEN': 'explicit-figma-test-token'})
+        reference = {'reference': self.remote + '?node-id=1-2&version-id=Fixed', 'executionScope': A}
+        process = AsyncMock(return_value=b'{"result":{"provenance":"OFFICIAL_FIGMA_EXPORT"}}')
         with patch('sfdc_agent.managed_source_reference.engine_root', return_value=root), \
-                patch('sfdc_agent.managed_source_reference._run_process', new=AsyncMock(return_value=b'{"result":{"provenance":"OFFICIAL_FIGMA_EXPORT"}}')), \
-                patch.dict(os.environ, {'FIGMA_PLAN_ACCESS_TOKEN': 'explicit-plan-fixture'}):
-            self.assertEqual((await self.request({'reference': self.remote + '?node-id=1-2&version-id=Fixed', 'executionScope': A}, path='/internal/v1/source-reference'))[0], 200)
+                patch('sfdc_agent.managed_source_reference._run_process', process):
+            for plan in (' ', 'explicit-plan-fixture'):
+                with self.subTest(plan_configured=bool(plan.strip())), patch.dict(os.environ, {'FIGMA_PLAN_ACCESS_TOKEN': plan}):
+                    self.assertEqual((await self.request(reference, path='/internal/v1/source-reference'))[0], 200)
+                expected = {'FIGMA_ACCESS_TOKEN': 'explicit-figma-test-token'}
+                if plan.strip():
+                    expected['FIGMA_PLAN_ACCESS_TOKEN'] = plan
+                self.assertEqual(process.call_args.args[5], expected)
 
     async def test_local_and_remote_owned_archives_do_not_receive_global_figma_tokens(self):
         source = execution_fixtures.ANALYSIS_SCRIPT.replace("source:{fileKey:new URL(request.sourceReference).pathname.split('/')[2]}",
