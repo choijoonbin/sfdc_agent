@@ -18,6 +18,7 @@ from .kiro_headless import HeadlessKiroSession, IDLE_SECONDS, SessionError, read
 from .image_input import ImageBinding, validate_image_input
 from .kiro_screen_projection import prepare_screen_fields
 from .screen_prompt_context import ScreenPromptContext, SCREEN_PROMPT_CONTEXT_CAPABILITY_VERSION
+from .screen_analysis_protocol import screen_analysis_protocol_capability
 from .prompt_registry import PROMPTS, RegistryError, runtime_release
 from .provider_capabilities import provider_receipt
 from .prompt_release_id import PromptReleaseId
@@ -97,8 +98,10 @@ class Prompt(BaseModel):
     png: str | None = None
     imageBinding: ImageBinding | None = None
     _screen_prompt_context: ScreenPromptContext | None = PrivateAttr(default=None)
+    _analysis_metadata: dict = PrivateAttr(default_factory=dict)
 
     def build(self, *, templates=None) -> str:
+        self._analysis_metadata.clear()
         if self.operation is not None and self.operation not in OPERATIONS:
             raise ValueError("Unsupported Kiro operation.")
         if self.fields is None and self.text:
@@ -107,7 +110,8 @@ class Prompt(BaseModel):
             if self.operation.startswith("screen."):
                 from .screen_tasks import build_screen_task
                 text = build_screen_task(self.operation, self.fields, templates=templates,
-                                         prepared_context=self._screen_prompt_context)
+                                         prepared_context=self._screen_prompt_context,
+                                         analysis_metadata=self._analysis_metadata)
             else:
                 from .story_tasks import build_story_task
                 text = build_story_task(self.operation, self.fields, templates=templates)
@@ -244,6 +248,7 @@ async def start_session(request: Request):
         raise
     return {"id": session_id, "executionMode": session.execution_mode, "promptReleaseId": release.id,
             "imageInputContractVersion": 1, "mcpAnalysisImageInputContractVersion": 1,
+            "screenAnalysisProtocolCapability": screen_analysis_protocol_capability(),
             "screenPromptContextEncodingVersion": SCREEN_PROMPT_CONTEXT_CAPABILITY_VERSION}
 
 
@@ -332,6 +337,7 @@ async def prompt_session(request: Request, session_id: str):
         receipt['analysisMessageProtocolVersion'] = 1
     if prepared.prompt_context is not None:
         receipt['sourcePromptContext'] = dict(prepared.prompt_context.receipt)
+    receipt.update(prompt._analysis_metadata)
     if prompt_run is not None and owner is not None:
         request.app.state.prompt_run_values.save(owner, prompt_run, started=started, release=release, mode=execution_mode)
     if prompt_run is not None and managed_capture:

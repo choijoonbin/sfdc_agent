@@ -4,13 +4,15 @@ import json
 from collections.abc import Mapping
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, StrictBool, StrictInt
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, StrictBool, StrictInt, model_validator
 
 from .prompt_templates import PromptTemplate
 from .component_library import ComponentLibrary
 from .nova_prompt_evidence import prompt_source_context
 from .prompt_projection import source_for_prompt, contract_for_prompt
 from .screen_prompt_context import ScreenPromptContext
+from .screen_analysis_protocol import AnalysisProtocol, validate_analysis_protocol, render_analysis_protocol, analysis_protocol_receipt
+from .mcp_prompt_projection import project_mcp_source_sections
 
 
 class TaskFields(BaseModel):
@@ -106,6 +108,7 @@ class GenerationFields(NodeFields):
     capturedContext: list[SourceSection] = Field(default_factory=list, max_length=41)
     sourceContext: dict | None = None
     analysisSourceReceipt: AnalysisSourceReceipt | None = None
+    analysisProtocol: AnalysisProtocol | None = None
     historyTables: list[dict] = Field(default_factory=list, max_length=1500)
     reviewedAnalysis: dict | None = None
     version: str = Field(pattern=r"^\d+(?:\.\d+)+$")
@@ -116,6 +119,14 @@ class GenerationFields(NodeFields):
     componentLibrary: ComponentLibrary | None = None
     designReleaseId: str | None = Field(default=None, pattern=r"^nextbss-\d{1,4}(?:\.\d{1,4}){1,2}-[a-f0-9]{64}$")
     _prompt_context: ScreenPromptContext | None = PrivateAttr(default=None)
+    _analysis_metadata: dict = PrivateAttr(default_factory=dict)
+
+    @model_validator(mode="before")
+    @classmethod
+    def reject_explicit_null_protocol(cls, value):
+        if isinstance(value, dict) and "analysisProtocol" in value and value["analysisProtocol"] is None:
+            raise ValueError("An explicit analysis protocol cannot silently use the legacy contract.")
+        return value
 
 
 def _json(value) -> str:
@@ -248,13 +259,19 @@ def _review_plan(args: GenerationFields, template: PromptTemplate) -> str:
         source["figmaRestSnapshot" if args.sourceKind == "figma-rest" else "localSource"] = source_for_prompt(prompt_source_context(args.sourceContext, args.novaContract))
     else:
         source["figmaContext"] = [section.model_dump() for section in (args.capturedContext or args.sourceSections)]
+        if args.analysisProtocol is not None:
+            projected = project_mcp_source_sections(source["figmaContext"], args.sourceContext, args.nodeId)
+            source["figmaContext"] = projected.sections
+            args._analysis_metadata.update(analysisProtocol=analysis_protocol_receipt(args.analysisProtocol),
+                                           projection=projected.receipt)
         if args.analysisSourceReceipt is not None:
             source["mcpVisualReference"] = {**args.analysisSourceReceipt.model_dump(),
                 "role": "VISUAL_REFERENCE_ONLY", "revisionVerified": False, "scaleVerified": False,
                 "identityStyleBehaviorProof": False}
     if args.historyTables and (not args.local or (args.sourceContext or {}).get("historyTables") != args.historyTables):
         source["historyTables"] = args.historyTables
-    return template.render(version=args.version, component_variants=args.componentVariants, source=_json(source))
+    managed_prompt = template.render(version=args.version, component_variants=args.componentVariants, source=_json(source))
+    return render_analysis_protocol(managed_prompt, args.analysisProtocol) if args.analysisProtocol is not None else managed_prompt
 
 
 def _metadata(args: ContextFields, template: PromptTemplate) -> str:
@@ -303,16 +320,25 @@ _TASKS = {
 
 
 def build_screen_task(operation: str, fields: dict, *, templates: Mapping[str, str] | None = None,
-                      prepared_context: ScreenPromptContext | None = None) -> str:
+                      prepared_context: ScreenPromptContext | None = None,
+                      analysis_metadata: dict | None = None) -> str:
+    if analysis_metadata is not None:
+        analysis_metadata.clear()
     try:
         contract, build_prompt = _TASKS[operation]
     except KeyError:
         raise ValueError("Unknown Screen Kiro operation.") from None
     args = contract.model_validate(fields)
+    target = args.evidence if isinstance(args, RepairFields) else args
+    if isinstance(target, GenerationFields) and target.analysisProtocol is not None:
+        validate_analysis_protocol(target.analysisProtocol, target.model_dump(), operation)
     if prepared_context is not None:
         target = args.evidence if isinstance(args, RepairFields) else args
         if not isinstance(target, GenerationFields) or not isinstance(prepared_context, ScreenPromptContext):
             raise ValueError('Prepared source context requires a structured Screen task.')
         prepared_context.matches(target.sourceContext)
         target._prompt_context = prepared_context
-    return build_prompt(args, PromptTemplate(operation, templates))
+    text = build_prompt(args, PromptTemplate(operation, templates))
+    if analysis_metadata is not None and isinstance(target, GenerationFields):
+        analysis_metadata.update(target._analysis_metadata)
+    return text

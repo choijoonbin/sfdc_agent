@@ -87,6 +87,8 @@ Figma MCP도 계정의 시트·플랜별 호출 한도가 있습니다. `FIGMA_M
 
 ## 수집 방식 전후 비교
 
+2026-12-03 후속 분석은 별도 `screenAnalysisProtocolCapability`로 등록 ID·원문 해시 계약과 최대 한 번의 부분 보정을 협상한다. 이 기능은 원본 수집 recipe와 별개이며 core 기본값을 바꾸지 않는다. 기존 Agent와 저장 분석의 제목 계약은 유지한다. 새 protocol은 도구 없는 MCP `screen.review-plan`에만 허용되며 생성 승인·REST/LOCAL 입력에 재사용하지 않는다. 자세한 설계와 실제 전후 검증은 [MCP 분석 보정 설계](https://github.com/choijoonbin/sfdc_ui/blob/dev/docs/mcp-analysis-refinement.md)에 있다.
+
 내부 `/internal/v1/figma-mcp/collect`의 선택적 `recipeId`는 `mcp-core-v1`(기본) 또는 `mcp-enriched-v1`입니다. 기본은 기존 메타데이터·디자인 컨텍스트·PNG 수집 3단계를 유지합니다. 후보 방식은 같은 3개 작업 고정 프롬프트 뒤에 추가 프롬프트 1회로 선택 루트의 `get_variable_defs`와 `get_code_connect_map`을 읽습니다. 기존 프롬프트 릴리스·본문·DB를 변경하지 않습니다. 수집 방식의 계획과 추가 프롬프트는 `mcp_collection_recipe.py`에서 버전·SHA256으로 고정합니다.
 
 후보 체크포인트는 동일 작업의 기본 체크포인트와 별도 키를 쓰므로 전후 결과를 혼동하지 않습니다. 반환된 `provenance.collectionRecipe`와 `coverage.enrichment`는 같은 수집 방식·출력 해시 영수증입니다. 추가 도구마다 `NOT_REQUESTED`, `OBSERVED`, `OBSERVED_EMPTY`, `NOT_SUPPORTED`, `NOT_OBSERVED`를 구분합니다. 빈 결과는 받은 응답이 비었다는 관측이며 전체 원본에 변수가 없다는 증명은 아닙니다. `NOT_SUPPORTED`는 원문 전송과 일치하는 호스트 스키마 로더의 정확한 `not_found` 응답으로만 기록합니다. 모델의 "도구 없음" 설명은 `NOT_OBSERVED`로 남으며 후보 수집은 완료 처리하지 않습니다. 후보는 두 도구 모두 관측 또는 엄격한 미지원 근거가 있어야 완료되고, 기본 수집 및 기존 캐시에는 이 조건을 소급 적용하지 않습니다. 기존 캐시는 `LEGACY_UNPINNED`이며 새 수집 방식으로 소급 표시하지 않습니다.
