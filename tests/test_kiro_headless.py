@@ -108,6 +108,38 @@ class HeadlessProcessTests(unittest.IsolatedAsyncioTestCase):
         }, clear=True))
         return Path(directory)
 
+    async def test_public_analysis_message_arrives_before_the_same_model_call_finishes(self):
+        from sfdc_agent.analysis_messages import unwrap_result, wrap_prompt
+        note = '다운로드 버튼과 파일 형식 선택 항목을 확인했습니다.'
+        prefix = json.dumps({'sfdcAnalysisStream': 1, 'messages': [note]}, ensure_ascii=False)[:-1]
+        text = prefix + ',"result":{"title":"다운로드"}}'
+        first = stream(update('agent_message_chunk', content={'type': 'text', 'text': prefix})).decode()
+        last = stream(completed(finalText=text)).decode()
+        self.fake_cli(f"""\
+            import sys, time
+            if sys.argv[1] == 'whoami':
+                print('Authenticated with API key')
+            else:
+                sys.stdin.read()
+                sys.stdout.write({first!r}); sys.stdout.flush()
+                time.sleep(0.5)
+                sys.stdout.write({last!r}); sys.stdout.flush()
+            """)
+        session, observed, ready = HeadlessKiroSession(TEST_KEY), [], asyncio.Event()
+        def receive(message):
+            observed.append(message)
+            ready.set()
+        session.analysis_message = receive
+        task = asyncio.create_task(session.call('prompt', {'text': wrap_prompt('Return JSON.'), 'png': None}, timeout=5))
+        try:
+            await asyncio.wait_for(ready.wait(), 4)
+            self.assertFalse(task.done(), 'The note must precede terminal model output')
+            result = await task
+            self.assertEqual(json.loads(unwrap_result(result['text'])), {'title': '다운로드'})
+            self.assertEqual(observed, [note])
+        finally:
+            await session.close()
+
     async def test_launches_isolated_cli_with_key_in_env_and_prompt_in_stdin(self):
         output = stream(completed(finalText='{"ok":true}')).decode()
         self.fake_cli(f"""\

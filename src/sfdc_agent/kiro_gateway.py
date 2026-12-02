@@ -269,6 +269,10 @@ async def prompt_session(request: Request, session_id: str):
     owner = trace_owner(request.headers) if prompt.fields is not None and prompt.operation in PROMPTS else None
     managed_capture = prompt.fields is not None and prompt.operation in OPERATIONS and managed_trace_enabled(request)
     projection_started = monotonic()
+    from .analysis_messages import OPERATIONS as message_operations, wrap_prompt, unwrap_result
+    streamed_analysis = context is not None and prompt.operation in message_operations
+    if streamed_analysis:
+        context.phase('preparing-ai')
     try:
         if execution_mode == "headless":
             if prompt.operation not in _HEADLESS_OPERATIONS[session.purpose]:
@@ -289,6 +293,11 @@ async def prompt_session(request: Request, session_id: str):
     except (ValueError, UnicodeError, TypeError, KeyError):
         raise SessionError("KIRO_TASK_INVALID", "Kiro 작업 요청의 원본 데이터 형식이 올바르지 않습니다.") from None
     payload = text.encode()
+    if streamed_analysis:
+        text = wrap_prompt(text)
+        payload = text.encode()
+        context.phase('analyzing')
+        session.analysis_message = lambda message: context.ai_message(message, prompt.operation)
     if prepared.prompt_context is not None:
         logger.info("Screen prompt context %s %s %s", prompt.operation,
                     (fields.get('evidence') if prompt.operation == 'screen.repair' else fields).get('nodeId'),
@@ -296,8 +305,17 @@ async def prompt_session(request: Request, session_id: str):
     operation = prompt.operation or "prompt"
     logger.info("Kiro %s started (%s, %s)", operation, session_id[:8], execution_mode)
     started = monotonic()
-    result = await get_session(request, session_id).call("prompt", {
-        "text": text, "png": None, **({"image": image} if image is not None else {})})
+    try:
+        result = await get_session(request, session_id).call("prompt", {
+            "text": text, "png": None, **({"image": image} if image is not None else {})})
+        if streamed_analysis:
+            result = {**result, 'text': unwrap_result(result['text'])}
+            context.phase('validating')
+    except (ValueError, KeyError, TypeError) as error:
+        raise SessionError('KIRO_HEADLESS_INVALID', 'AI 분석 응답 형식을 확인할 수 없습니다.') from error
+    finally:
+        if streamed_analysis:
+            session.analysis_message = None
     completed_session = get_session(request, session_id)
     receipt = getattr(completed_session, "provider_receipt", None)
     if not isinstance(receipt, dict):
@@ -309,6 +327,8 @@ async def prompt_session(request: Request, session_id: str):
             raise SessionError("KIRO_IMAGE_DELIVERY_UNVERIFIED", "원본 PNG 입력의 전달 완료 기록을 확인하지 못했습니다.")
     receipt = {**receipt, 'gatewayPerformance': {'schemaVersion': 1, 'projectionMs': projection_ms,
         'promptBuildMs': build_ms, 'sessionCallMs': max(0, round((monotonic() - started) * 1000))}}
+    if streamed_analysis:
+        receipt['analysisMessageProtocolVersion'] = 1
     if prepared.prompt_context is not None:
         receipt['sourcePromptContext'] = dict(prepared.prompt_context.receipt)
     if prompt_run is not None and owner is not None:

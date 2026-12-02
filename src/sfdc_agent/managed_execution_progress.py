@@ -23,9 +23,10 @@ _CONTEXTS = {}
 _TOKENS = {}
 _LOCK = RLock()
 _ATTEMPTS = {}
+_HISTORY = {}
 _RETAINED_ATTEMPTS = 256
 MAX_ATTEMPT = 2147483647
-_PHASES = {'starting', 'connecting', 'generating', 'analyzing', 'local-analyzing'}
+_PHASES = {'starting', 'connecting', 'generating', 'analyzing', 'local-analyzing', 'preparing-ai', 'validating', 'saving'}
 
 
 class ExecutionScope(BaseModel):
@@ -39,6 +40,11 @@ class Cancellation(BaseModel):
     model_config = ConfigDict(extra='forbid')
     executionScope: ExecutionScope
     deadlineEpochSeconds: int = Field(strict=True, gt=0)
+
+
+class ProgressRead(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    executionScope: ExecutionScope
 
 
 def _scope(value):
@@ -107,6 +113,8 @@ class ExecutionContext:
     node_id: str | None = None
     figma_authorization: dict = field(default_factory=dict)
     source_acquisition: str | None = None
+    events: list = field(default_factory=list)
+    sequence: int = 0
 
     def alive(self):
         return not self.closed and self.expires > monotonic() and (not self.token or managed_context_alive(self.token))
@@ -121,7 +129,30 @@ class ExecutionContext:
         if event.get('type') == 'status':
             phase = event.get('stage')
             if phase in _PHASES and self.view['status'] == 'running':
-                self.view = {'status': 'running', 'phase': phase}
+                self.phase(phase)
+
+    def phase(self, phase):
+        if self.alive() and phase in _PHASES and self.view.get('phase') != phase:
+            self.view = {'status': 'running', 'phase': phase}
+            self._append({'type': 'phase', 'phase': phase})
+
+    def ai_message(self, text, operation):
+        from .analysis_messages import OPERATIONS, public_text
+        if self.alive() and operation in OPERATIONS and public_text(text):
+            self._append({'type': 'ai-message', 'origin': 'AI', 'operation': operation, 'text': text})
+
+    def _append(self, value):
+        with _LOCK:
+            if self.sequence >= 256:
+                return
+            self.sequence += 1
+            self.events.append({'sequence': self.sequence, 'at': int(time() * 1000), **value})
+            self.events[:] = self.events[-64:]
+
+    def snapshot(self):
+        with _LOCK:
+            return {'schemaVersion': 1, 'jobId': self.job_id, 'attempt': self.attempt,
+                    'phase': self.view.get('phase', 'connecting'), 'events': list(self.events)}
 
     async def close(self):
         self.closed = True
@@ -193,6 +224,13 @@ async def execution_progress(payload, token, timeout):
             await context.close()
         finally:
             with _LOCK:
+                for old_key, entry in list(_HISTORY.items()):
+                    if entry['expires'] <= monotonic():
+                        _HISTORY.pop(old_key, None)
+                if len(_HISTORY) >= 256:
+                    _HISTORY.pop(next(iter(_HISTORY)))
+                _HISTORY[key] = {'expires': monotonic() + 300, 'scope': context.execution_scope,
+                                 'actor': context.actor_user_id, 'snapshot': context.snapshot()}
                 if _CONTEXTS.get(key) is context:
                     _CONTEXTS.pop(key, None)
                 if _TOKENS.get(token) is context:
@@ -227,6 +265,28 @@ def managed_execution_context(request):
     if context and not context.alive():
         raise HTTPException(403, 'The execution attempt ended.')
     return context
+
+
+@router.post('/{job_id}/attempts/{attempt}/progress')
+async def read_progress(request: Request, job_id: UUID, attempt: int):
+    from .managed_http import parse_request
+    _authorize(request)
+    if not 1 <= attempt <= MAX_ATTEMPT:
+        raise _failure('EXECUTION_ATTEMPT_INVALID', 422)
+    value = await parse_request(request, ProgressRead, max_bytes=4096)
+    actor = str(value.executionScope.actorUserId) if value.executionScope.actorUserId else None
+    key = (str(job_id), attempt)
+    with _LOCK:
+        stamp = _ATTEMPTS.get(str(job_id))
+        if stamp and (stamp['scope'] != _scope(value) or stamp['attempt'] != attempt):
+            raise _failure('EXECUTION_ATTEMPT_CONFLICT')
+        context = _CONTEXTS.get(key)
+        if context and context.alive() and context.execution_scope == _scope(value) and context.actor_user_id == actor:
+            return context.snapshot()
+        entry = _HISTORY.get(key)
+        if entry and entry['expires'] > monotonic() and entry['scope'] == _scope(value) and entry['actor'] == actor:
+            return entry['snapshot']
+    raise _failure('EXECUTION_PROGRESS_UNAVAILABLE', 404)
 
 
 @router.post('/{job_id}/attempts/{attempt}/cancel', status_code=204)

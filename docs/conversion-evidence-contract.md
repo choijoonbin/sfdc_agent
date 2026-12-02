@@ -34,6 +34,14 @@ REST·로컬의 `sourceContext`는 원본 확인·PNG 식별·결과 보정용 c
 
 ## 서비스 인증과 실행 범위
 
+### 실제 AI 분석 안내
+
+관리형 Screen/Story 분석(`screen.review-plan`, `screen.analyze.local`, `screen.plan`, `story.analysis`, `story.classification`)은 기존 모델 호출 한 번에서 공개 안내와 결과를 함께 받습니다. `analysis_messages.py`가 고정 업무 프롬프트 앞에 버전 1 전송 규약을 붙여 `{"sfdcAnalysisStream":1,"messages":["한국어 관찰"],"result":{기존 결과}}`를 요청합니다. 원래 업무 템플릿·핀은 그대로이며 실제 전송 프롬프트의 digest/bytes와 `providerReceipt.analysisMessageProtocolVersion=1`을 남깁니다. 추가 모델 호출이나 활성 프롬프트 릴리스 변경은 없습니다.
+
+Headless의 `stream-json`에서 공개 `agent_message_chunk`의 완성된 문자열만 증분 수집합니다. thought·tool·임의 stdout은 전달하지 않습니다. 최대 12문장·문장당 360자, 제어문자·자격 증명 패턴을 검사하며 표시 실패·거절된 문장은 업무 결과를 실패시키지 않습니다. `result`를 꺼낸 뒤 기존 Node 분석 JSON·근거 계약으로 검증합니다. 예전 envelope 없는 응답은 기존 파서·보정 경로를 유지합니다. 문장은 관찰일 뿐 성공·검증 완료 판정이 아니며 원문 식별자·개인정보·비밀값·내부 사고과정을 요청하지 않습니다. 규칙 기반 NOVA 분석은 모델을 호출하지 않습니다.
+
+`managed_execution_progress.py`는 실제 준비·모델 실행·검증·저장 경계와 안내를 현재 job/attempt에 붙입니다. Spring만 서비스 Bearer와 동일 `executionScope`의 tenant/workspace/actor로 내부 progress를 읽습니다. context 종료 후 5분 보존(최대 256개 시도), 현재 시도 내 최대 256개 이벤트·snapshot 64개입니다. 새 시도 시작 시 이전 시도 읽기는 거절됩니다. Spring의 임대 fence와 내구 저장·SSE 계약은 [BACK API](../../SFDC_BACK/docs/api.md)를 따릅니다. 연결 종료는 실행 취소가 아니며 UI에서 Agent에 직접 접속하지 않습니다.
+
 Main Agent는 `SFDC_AGENT_MANAGED_ONLY=1`로 실행합니다. HTTP 경로는 `/health`, 서비스 Bearer 인증을 사용하는 `/internal/v1/`, 실행별 인증을 사용하는 `/internal/kiro/sessions`입니다. 파일럿 `/runs`, SQLite 프롬프트 `/internal/prompts`, 로컬 디자인 후보 API는 404이며 `/health`는 전역 SQLite 활성 프롬프트를 조회하지 않습니다.
 
 - `SFDC_AGENT_EXECUTION_TOKEN`은 Spring–Agent 서비스 Bearer이며 Node 자식에게 전달하지 않습니다.

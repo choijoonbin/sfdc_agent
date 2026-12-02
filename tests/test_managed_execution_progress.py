@@ -1,4 +1,5 @@
 import os
+import json
 from time import time
 import unittest
 from unittest.mock import patch
@@ -28,6 +29,7 @@ class ManagedExecutionProgressTests(unittest.IsolatedAsyncioTestCase):
 
     def setUp(self):
         self.enterContext(patch.dict(os.environ, {
+            'PATH': os.environ.get('PATH', ''),
             'SFDC_AGENT_MANAGED_ONLY': '1',
             'SFDC_AGENT_EXECUTION_TOKEN': 'progress-service-fixture',
             'SFDC_MANAGED_AGENT_ORIGIN': 'http://127.0.0.1:8766',
@@ -49,6 +51,58 @@ class ManagedExecutionProgressTests(unittest.IsolatedAsyncioTestCase):
     def headers(self):
         return ((b'x-sfdc-managed-prompt', runner_token().encode()), (b'x-sfdc-kiro-purpose', b'screen'))
 
+    async def test_progress_is_scoped_attempt_fenced_and_retained_after_completion(self):
+        path = '/internal/v1/executions/' + str(self.payload.jobId) + '/attempts/1/progress'
+        scope = {'executionScope': self.payload.executionScope.model_dump(mode='json', exclude_none=True)}
+        with execution_prompts(self.bundle):
+            async with execution_progress(self.payload, runner_token(), 90) as context:
+                context.phase('analyzing')
+                context.ai_message('파일명 입력과 다운로드 버튼이 있습니다.', 'screen.review-plan')
+                context.ai_message('Bearer forbidden', 'screen.review-plan')
+                context.ai_message('노출 금지', 'unrecognized.operation')
+                self.assertEqual((await self.request('POST', path, scope))[0], 401)
+                wrong = {'executionScope': {**scope['executionScope'], 'workspaceId': str(uuid4())}}
+                self.assertEqual((await self.request('POST', path, wrong, extra_headers=SERVICE))[0], 409)
+                wrong_actor = {'executionScope': {**scope['executionScope'], 'actorUserId': str(uuid4())}}
+                self.assertEqual((await self.request('POST', path, wrong_actor, extra_headers=SERVICE))[0], 404)
+                status, value = await self.request('POST', path, scope, extra_headers=SERVICE)
+                self.assertEqual(status, 200)
+                self.assertEqual([event['type'] for event in value['events']], ['phase', 'ai-message'])
+                self.assertEqual(value['events'][-1]['origin'], 'AI')
+                context.phase('saving')
+            self.assertEqual((await self.request('POST', path, scope, extra_headers=SERVICE))[1]['phase'], 'saving')
+            with execution_prompts(self.bundle):
+                async with execution_progress(self.payload.model_copy(update={'attempt': 2}), runner_token(), 90):
+                    self.assertEqual((await self.request('POST', path, scope, extra_headers=SERVICE))[0], 409)
+
+    async def test_gateway_unwraps_same_call_result_and_labels_its_actual_prompt(self):
+        from screen_prompt_context_fixtures import screen_fields
+        class StreamingSession(StubSession):
+            async def call(self, method, params=None, timeout=None):
+                self.calls.append((method, params))
+                self.analysis_message('파일 형식을 선택할 수 있는 화면입니다.')
+                return {'text': json.dumps({'sfdcAnalysisStream': 1, 'messages': [], 'result': {'facts': []}}),
+                        'stopReason': 'end_turn', 'toolCalls': []}
+        session = StreamingSession()
+        async with kiro_lifespan(app):
+            with execution_prompts(self.bundle):
+                async with execution_progress(self.payload, runner_token(), 90) as context:
+                    with patch('sfdc_agent.kiro_gateway.read_key', return_value=KEY), patch(
+                            'sfdc_agent.kiro_gateway.HeadlessKiroSession', return_value=session):
+                        status, opened = await self.request('POST', BASE, {'fileKey': 'ApprovedFile', 'readFigma': False,
+                            'promptReleaseId': self.bundle.releaseId}, extra_headers=self.headers())
+                    self.assertEqual(status, 200)
+                    fields = {**screen_fields(), 'fileKey': 'ApprovedFile'}
+                    status, reply = await self.request('POST', BASE + '/' + opened['id'] + '/prompt',
+                        {'operation': 'screen.review-plan', 'fields': fields}, extra_headers=self.headers())
+                    self.assertEqual(status, 200, reply)
+                    self.assertEqual(json.loads(reply['text']), {'facts': []})
+                    self.assertEqual(reply['providerReceipt']['analysisMessageProtocolVersion'], 1)
+                    self.assertIn('ORIGINAL PINNED TASK:', session.calls[0][1]['text'])
+                    self.assertEqual(context.snapshot()['events'][-2]['type'], 'ai-message')
+                    self.assertEqual(context.snapshot()['phase'], 'validating')
+                    self.assertIsNone(session.analysis_message)
+
     async def test_bound_session_is_key_only_and_has_no_authorization_routes(self):
         session = StubSession()
         async with kiro_lifespan(app):
@@ -68,7 +122,7 @@ class ManagedExecutionProgressTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual((await self.request('POST', path + '/authorize', {}, extra_headers=self.headers()))[0], 404)
                     self.assertEqual((await self.request('GET',
                         '/internal/v1/executions/' + str(self.payload.jobId) + '/attempts/1/progress',
-                        extra_headers=SERVICE))[0], 404)
+                        extra_headers=SERVICE))[0], 405)
             self.assertTrue(session.closed)
 
     async def test_managed_session_rejects_figma_mcp_raw_text_and_wrong_source(self):

@@ -386,6 +386,9 @@ class HeadlessKiroSession:
             stage = "model"
             model_started = loop.time()
             observation = StreamObservation()
+            if callback := getattr(self, 'analysis_message', None):
+                from .analysis_messages import AnalysisMessageObserver
+                observation = AnalysisMessageObserver(observation, callback)
             diagnostics = {"exit_status": None, "stdout_bytes": None, "parsed_events": 0}
             status, output = await _execute(binary, args, workspace, env, remaining, prompt=transport_prompt, observation=observation)
             performance.update(observation.receipt())

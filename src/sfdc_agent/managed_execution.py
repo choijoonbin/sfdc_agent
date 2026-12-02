@@ -196,6 +196,7 @@ async def _execute(payload: ExecutionRequest) -> ExecutionResult:
                             directory = output_directory(payload)
                         environment['SFDC_ANALYSIS_OUTPUT'] = str(directory)
                     output = await _run_process(binary, runner, scratch, timeout, encoded, environment)
+                    context.phase('validating')
                     result = _parse_result(output, payload.operation)
                     if directory:
                         analysis_runtime_root = engine_root().resolve(strict=True)
@@ -208,6 +209,7 @@ async def _execute(payload: ExecutionRequest) -> ExecutionResult:
                             raise WorkerExecutionFailure({"schemaVersion": 1, "code": "EXECUTION_OUTPUT_INVALID",
                                                           "stage": "output-validation"}) from None
                         if storage:
+                            context.phase('saving')
                             await storage_io(storage.publish_output, directory,
                                 f'analysis/{payload.jobId}/{payload.attempt}', 'manifest.json',
                                 result.analysisView.manifestSha256, analysis=True, deadline=payload.deadlineEpochSeconds)
