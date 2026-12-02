@@ -243,7 +243,8 @@ async def start_session(request: Request):
         await session.close()
         raise
     return {"id": session_id, "executionMode": session.execution_mode, "promptReleaseId": release.id,
-            "imageInputContractVersion": 1, "screenPromptContextEncodingVersion": SCREEN_PROMPT_CONTEXT_CAPABILITY_VERSION}
+            "imageInputContractVersion": 1, "mcpAnalysisImageInputContractVersion": 1,
+            "screenPromptContextEncodingVersion": SCREEN_PROMPT_CONTEXT_CAPABILITY_VERSION}
 
 
 @router.get("/{session_id}/events")

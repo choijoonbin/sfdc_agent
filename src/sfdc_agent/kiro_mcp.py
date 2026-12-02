@@ -27,6 +27,7 @@ from .prompt_templates import PromptTemplate, load_baseline_templates
 from .figma_mcp_secrets import McpSecretStore
 from .provider_capabilities import cli_identity, model_identifier
 from .mcp_acquisition_readiness import require_design_context_content
+from .mcp_collection_recipe import CORE_RECIPE_ID, SUPPLEMENTAL_TOOLS, collection_recipe, require_collection_recipe_evidence
 
 _MAX_BYTES = 64 * 1024 * 1024
 _MAX_CALLS = 64
@@ -240,6 +241,7 @@ class FigmaToolPolicy:
         self.calls = {}
         self.transcript = []
         self.pending_offloads = set()
+        self.supplemental_only = False
         self.home, self.session_id = home, None
 
     def _schema_load(self, call):
@@ -251,7 +253,9 @@ class FigmaToolPolicy:
     def _valid_input(self, identity, inputs):
         return (isinstance(identity, tuple) and identity[0] == self.server and identity[1] in READ_TOOLS
                 and isinstance(inputs, dict) and inputs.get("fileKey") == self.file_key
-                and inputs.get("nodeId") in self.nodes)
+                and inputs.get("nodeId") in self.nodes
+                and (not self.supplemental_only or identity[1] in SUPPLEMENTAL_TOOLS
+                     and inputs.get("nodeId") == self.node_id and set(inputs) == {"fileKey", "nodeId"}))
 
     def permission(self, params):
         call = params.get("toolCall", {})
@@ -303,6 +307,11 @@ class FigmaToolPolicy:
                 # Kiro 3.6.2 lazily loads the configured MCP reader's schema.
                 # It is infrastructure, not Figma source or arbitrary builtin
                 # permission. No displayed tool title is used as authority.
+                output = call.get("rawOutput", {})
+                if self.supplemental_only and (not isinstance(output, dict) or output.get("isError") is True or any(
+                        output.get(key) is True for key in ("truncated", "isTruncated", "hasMore"))):
+                    raise _error("FIGMA_MCP_EVIDENCE_INCOMPLETE", "추가 Figma MCP 도구의 스키마 조회를 온전히 확인하지 못했습니다.",
+                                 "SUPPLEMENTAL_SCHEMA_UNVERIFIED")
                 return
             approval = self.approvals.get(call_id)
             if not approval:
@@ -399,7 +408,7 @@ class FigmaToolPolicy:
 
 class KiroMcpReader:
     def __init__(self, *, home, work, server, file_key, node_id, key, templates=None, prompt_release_id=None,
-                 connection_scope=None, open_external_url=None):
+                 connection_scope=None, open_external_url=None, recipe_id=CORE_RECIPE_ID):
         self.home, self.work, self.server, self.key = home, work, server, key
         self.policy = FigmaToolPolicy(server, file_key, node_id, home=home)
         self.session_id = None
@@ -410,6 +419,7 @@ class KiroMcpReader:
         self._process = None
         self._owned = None
         self.templates = templates
+        self.recipe = collection_recipe(recipe_id)
         self.prompt_release_id = prompt_release_id
         self.secrets = McpSecretStore(connection_scope, home) if connection_scope else None
         self.open_external_url = open_external_url
@@ -435,7 +445,8 @@ class KiroMcpReader:
             return None
         identity, stamp = approval
         inputs = call.get("rawInput")
-        if (identity != (self.server, "get_metadata") or not self.policy._valid_input(identity, inputs)
+        expected_tool = {"metadata": "get_metadata", "design-context": "get_design_context"}.get(self.collection_stage)
+        if (expected_tool is None or identity != (self.server, expected_tool) or not self.policy._valid_input(identity, inputs)
                 or json.dumps(inputs, sort_keys=True, separators=(",", ":")) != stamp):
             return None
         meta = call.get("_meta")
@@ -454,7 +465,7 @@ class KiroMcpReader:
         return sha256(json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode()).hexdigest()
 
     def _defer_metadata_offload(self, update, error):
-        if (self._metadata_barrier_used or self.failed_authorization or self.collection_stage != "metadata"
+        if (self._metadata_barrier_used or self.failed_authorization or self.collection_stage not in {"metadata", "design-context"}
                 or error.code != "FIGMA_MCP_EVIDENCE_INCOMPLETE" or getattr(error, "evidence_reason", None) != "TOOL_OFFLOAD_UNVERIFIED"):
             return False
         assessment = getattr(error, "offload_assessment", {})
@@ -464,12 +475,14 @@ class KiroMcpReader:
             return False
         call_id = update.get("toolCallId")
         call = self.policy.calls.get(call_id, {})
+        if any(call.get("rawOutput", {}).get(key) is True for key in ("truncated", "isTruncated", "hasMore")):
+            return False
         binding = self._source_binding(call_id, call)
         if not binding or call.get("status") != "completed":
             return False
         self._pending_offload = {"callId": call_id, "binding": binding, "nodes": set(self.policy.nodes),
             "fileKey": self.policy.file_key, "nodeId": self.policy.node_id, "sessionId": self.session_id,
-            "promptRequestId": self._counter}
+            "promptRequestId": self._counter, "stage": self.collection_stage, "toolName": binding["identity"][1]}
         self._metadata_barrier_used = True
         self.policy.pending_offloads.add(call_id)
         self._metadata_barrier_receipt.update(outcome="WAITING_SAME_PROMPT", initialAssessment=assessment,
@@ -502,7 +515,7 @@ class KiroMcpReader:
         self._metadata_barrier_receipt["barrierAttempts"] = 1
         self._metadata_barrier_receipt["promptReturnedEndTurn"] = True
         call = self.policy.calls.get(pending["callId"], {})
-        same = (self._metadata_barrier_receipt["barrierAttempts"] == 1 and self.collection_stage == "metadata"
+        same = (self._metadata_barrier_receipt["barrierAttempts"] == 1 and self.collection_stage == pending["stage"]
                 and self.policy.nodes == pending["nodes"] and call.get("status") == "completed"
                 and self.policy.file_key == pending["fileKey"] and self.policy.node_id == pending["nodeId"]
                 and self.session_id == pending["sessionId"]
@@ -516,6 +529,8 @@ class KiroMcpReader:
             # Exactly once after the same prompt's end_turn, all original path,
             # ownership, link, byte, UTF8 and UTF16 guards run without changes.
             normalized = _tool_content(call, home=self.home, session_id=self.session_id)
+            if pending["toolName"] == "get_design_context":
+                validate_design_context_output(normalized)
         except SessionError as error:
             self._metadata_barrier_receipt["outcome"] = "REJECTED_AT_BARRIER"
             self._metadata_barrier_receipt["barrierAssessment"] = getattr(error, "offload_assessment", None)
@@ -525,10 +540,11 @@ class KiroMcpReader:
         self._pending_offload = None
         # Previously verified metadata from this turn may become scoped only
         # after the pending original itself has passed the unchanged reader.
-        for call_id, observed in self.policy.calls.items():
-            approval = self.policy.approvals.get(call_id)
-            if approval and approval[0] == (self.server, "get_metadata") and isinstance(observed.get("_normalizedOutput"), dict):
-                self.policy._discover_nodes(observed["_normalizedOutput"])
+        if pending["toolName"] == "get_metadata":
+            for call_id, observed in self.policy.calls.items():
+                approval = self.policy.approvals.get(call_id)
+                if approval and approval[0] == (self.server, "get_metadata") and isinstance(observed.get("_normalizedOutput"), dict):
+                    self.policy._discover_nodes(observed["_normalizedOutput"])
         receipt = normalized.get("_sfdcCaptureReceipt", {})
         self._metadata_barrier_receipt.update(outcome="VERIFIED_AT_BARRIER", nodesAfter=len(self.policy.nodes),
             verifiedSourceSha256=receipt.get("offloadSha256"), verifiedSourceBytes=receipt.get("offloadBytes"),
@@ -635,8 +651,8 @@ class KiroMcpReader:
                 await self._send({"jsonrpc": "2.0", "id": message["id"], "result": {}})
             elif method == "session/request_permission" and params.get("sessionId") == self.session_id:
                 if self._pending_offload:
-                    # Pending metadata cannot authorize further source calls while
-                    # the original metadata is still unverified.
+                    # Pending source text cannot authorize further calls while
+                    # the original metadata/design context is still unverified.
                     option = next((item for item in params.get("options", []) if isinstance(item, dict)
                         and item.get("kind") == "reject_once" and isinstance(item.get("optionId"), str)), None)
                     result = {"outcome": {"outcome": "selected", "optionId": option["optionId"]}} if option else {"outcome": {"outcome": "cancelled"}}
@@ -747,8 +763,12 @@ class KiroMcpReader:
                     **reference, "maxDimension": 8192, "enableBase64Response": True, "contentsOnly": False},
                     separators=(",", ":")), metadata="")
                 stages = []
-                for stage, prompt in (("metadata", metadata), ("design-context", design), ("capture", screenshot)):
+                prompts = [("metadata", metadata), ("design-context", design), ("capture", screenshot)]
+                if supplemental := self.recipe.supplemental_prompt(self.policy.file_key, self.policy.node_id):
+                    prompts.append(("enrichment", supplemental))
+                for stage, prompt in prompts:
                     self.collection_stage = stage
+                    self.policy.supplemental_only = stage == "enrichment"
                     stage_started = monotonic()
                     result = await self._rpc("session/prompt", {"sessionId": self.session_id,
                         "prompt": [{"type": "text", "text": prompt}]})
@@ -760,8 +780,9 @@ class KiroMcpReader:
                     self._finish_offload_barrier(result)
                 self.collection_stage = "evidence-validation"
                 evidence = self.policy.evidence()
-                return {"toolEvidence": evidence, "rawTranscript": self.policy.transcript,
+                collected = {"toolEvidence": evidence, "rawTranscript": self.policy.transcript,
                         "rawWireTranscript": self.wire_transcript,
+                        "collectionRecipe": self.recipe.pin(),
                         **({"sourceReadBarrier": self._source_read_barrier_receipt()} if self._metadata_barrier_used else {}),
                         "promptReleaseId": self.prompt_release_id,
                         "acquisitionTemplates": {name: sha256(templates[name].encode()).hexdigest()
@@ -771,6 +792,13 @@ class KiroMcpReader:
                                             "cli": cli_identity(binary)},
                         "performance": {"connectionMs": connection_ms, "stages": stages,
                                         "collectionMs": max(0, round((monotonic() - started) * 1000))}}
+                try:
+                    require_collection_recipe_evidence({**collected, "identity": {
+                        **reference, **({"collectionRecipeId": self.recipe.id} if self.recipe.id != CORE_RECIPE_ID else {})}})
+                except ValueError:
+                    raise _error("FIGMA_MCP_EVIDENCE_INCOMPLETE", "추가 Figma MCP 읽기 결과 또는 도구 미지원 근거를 확인하지 못했습니다.",
+                                 "SUPPLEMENTAL_TOOLS_UNOBSERVED") from None
+                return collected
         except TimeoutError:
             primary = _error("FIGMA_MCP_AUTH_REQUIRED" if not self.connected else "FIGMA_MCP_TIMEOUT",
                              "Figma MCP 인증·연결을 확인해 주세요." if not self.connected else "Figma MCP 수집 시간이 초과됐습니다.")

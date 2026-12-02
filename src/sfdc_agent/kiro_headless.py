@@ -321,7 +321,7 @@ class HeadlessKiroSession:
             raise SessionError("KIRO_TASK_INVALID", "헤드리스 세션에는 검증된 작업 입력이 필요합니다.")
         image = params.get("image")
         if image is not None and (not isinstance(image, ImageInput) or self.purpose != "screen"):
-            raise SessionError("KIRO_TASK_INVALID", "원본 이미지는 검증된 Screen 생성·보정 작업에서만 지원합니다.")
+            raise SessionError("KIRO_TASK_INVALID", "원본 이미지는 검증된 Screen 작업에서만 지원합니다.")
         if self._turn is not None:
             raise SessionError("KIRO_BUSY", "이미 Kiro 작업이 진행 중입니다.")
         self._turn = asyncio.create_task(self._run(params["text"], timeout, image=image))

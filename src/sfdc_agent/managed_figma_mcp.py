@@ -20,6 +20,8 @@ from .kiro_mcp import _metadata_root, validate_design_context_output
 from .managed_execution_progress import managed_execution_context
 from .managed_prompts import current_managed_release
 from .figma_mcp_capabilities import mcp_capability_receipt
+from .mcp_analysis_image import register_mcp_analysis_source
+from .mcp_collection_recipe import CORE_RECIPE_ID, CollectionRecipeId, collection_recipe, require_collection_recipe_evidence
 
 router = APIRouter(prefix="/internal/v1/figma-mcp", include_in_schema=False)
 _SAFE_CODES = {"FIGMA_MCP_AUTH_REQUIRED", "FIGMA_MCP_CONFIG_REQUIRED", "FIGMA_MCP_CONNECTION_REVOKED",
@@ -34,6 +36,7 @@ class Collection(BaseModel):
     fileKey: str = Field(pattern=r"^[A-Za-z0-9]{1,160}$")
     nodeId: str = Field(pattern=r"^(?:[0-9]+:[0-9]+|I[0-9]+:[0-9]+(?:;[0-9]+:[0-9]+)*)$")
     snapshotId: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
+    recipeId: CollectionRecipeId = CORE_RECIPE_ID
 
 
 def _encode(value):
@@ -41,10 +44,15 @@ def _encode(value):
 
 
 class SnapshotStore:
-    def __init__(self, directory, scope, job_id, file_key, node_id):
+    def __init__(self, directory, scope, job_id, file_key, node_id, *, recipe_id=CORE_RECIPE_ID):
         self.directory, self.scope = directory, scope
         self.identity = {"connectionRef": connection_ref(scope), "jobId": job_id,
                          "fileKey": file_key, "nodeId": node_id}
+        recipe = collection_recipe(recipe_id)
+        # Core keeps its historical cache key. Candidate jobs cannot reuse or
+        # overwrite a baseline checkpoint for the same principal/job/source.
+        if recipe.id != CORE_RECIPE_ID:
+            self.identity["collectionRecipeId"] = recipe.id
         self.key = sha256(_encode(self.identity)).hexdigest()
         self.root = directory / "snapshots"
 
@@ -98,6 +106,10 @@ class SnapshotStore:
     @staticmethod
     def response(value, digest, reused):
         tools = value["toolEvidence"]
+        try:
+            recipe_receipt = require_collection_recipe_evidence(value)
+        except (ValueError, TypeError, KeyError, RecursionError, UnicodeError):
+            raise SessionError("FIGMA_MCP_SNAPSHOT_CHANGED", "저장된 Figma MCP 수집 방식 또는 추가 근거의 범위가 일치하지 않습니다.") from None
         design_assessments = []
         for call in tools:
             if any(call["output"].get(key) is True for key in ("truncated", "isTruncated", "hasMore")):
@@ -110,6 +122,7 @@ class SnapshotStore:
                       "collectedAtEpochSeconds": value["collectedAtEpochSeconds"], "snapshotId": digest,
                       "promptReleaseId": value.get("promptReleaseId"), "acquisitionTemplates": value.get("acquisitionTemplates", {}),
                       "providerReceipt": value.get("providerReceipt", {}),
+                      "collectionRecipe": recipe_receipt,
                       "capabilities": mcp_capability_receipt(value, digest)}
         metadata_nodes, properties = {}, set()
         for call in tools:
@@ -130,6 +143,7 @@ class SnapshotStore:
                     # fragment can never be counted as complete authored data.
                     continue
         coverage = {"status": "PARTIAL", "transportRawPreserved": True,
+                    "enrichment": recipe_receipt,
                     "tools": sorted({item["name"] for item in tools}),
                     "designContextReadiness": {"status": "CONTEXT_OBSERVED" if design_assessments
                         and all(item["status"] == "CONTEXT_OBSERVED" for item in design_assessments) else "RETRY_REQUIRED",
@@ -188,15 +202,16 @@ async def collect(request: Request):
     try:
         directory, _ = read_connection(scope)
         with connection_lock(directory):
-            store = SnapshotStore(directory, scope, context.job_id, payload.fileKey, payload.nodeId)
+            store = SnapshotStore(directory, scope, context.job_id, payload.fileKey, payload.nodeId, recipe_id=payload.recipeId)
             cached = store.load(payload.snapshotId)
             if cached:
+                register_mcp_analysis_source(context, cached)
                 return cached
             _, home, work, server = prepare_home(scope)
             release = current_managed_release(request)
             reader = KiroMcpReader(home=home, work=work, server=server, file_key=payload.fileKey,
                                    node_id=payload.nodeId, key=read_key(), templates=release.templates, prompt_release_id=release.id,
-                                   connection_scope=scope)
+                                   connection_scope=scope, recipe_id=payload.recipeId)
             task = asyncio.create_task(reader.collect(timeout=max(1, min(180, context.expires - monotonic()))))
             try:
                 # Retiring a managed job closes bound sessions and cancels this
@@ -209,7 +224,9 @@ async def collect(request: Request):
                 context.bind(owned)
                 collected = await task
                 _scope(context, payload)
-                return store.save(collected)
+                saved = store.save(collected)
+                register_mcp_analysis_source(context, saved)
+                return saved
             except Exception as error:
                 try:
                     store.save_failure(reader, error)

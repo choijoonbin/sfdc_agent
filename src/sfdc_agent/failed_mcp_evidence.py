@@ -33,7 +33,7 @@ _SECRET_TEXT = re.compile(r"\bBearer\s+\S+|\b(?:access|refresh|id)[_-]token[\"']
                           r"https?://[^/\s\"<>]+@|"
                           r"https?://[^\s\"<>]*(?:[?&](?:code|token|access_token|refresh_token|client_secret)=|/oauth(?:/|\?))", re.I)
 _AUTH_NOTICE = re.compile(r"\b(?:oauth|authenticate|authentication|authorization|sign\s+in|log\s+in)\b|\b(?:401|403)\b", re.I)
-_STAGES = {"startup", "initialize", "session-new", "connection", "metadata", "design-context", "capture", "evidence-validation"}
+_STAGES = {"startup", "initialize", "session-new", "connection", "metadata", "design-context", "capture", "enrichment", "evidence-validation"}
 _FAILURES = {"FIGMA_MCP_AUTH_REQUIRED", "FIGMA_MCP_AUTH_REVOKED", "FIGMA_MCP_CONNECTION_REVOKED",
              "FIGMA_MCP_EVIDENCE_INCOMPLETE", "FIGMA_MCP_RATE_LIMITED", "FIGMA_MCP_TOOL_SCOPE_DENIED",
              "FIGMA_MCP_INVALID_INPUT", "FIGMA_MCP_TRANSPORT_FAILED", "FIGMA_MCP_TRANSPORT_INVALID",
@@ -47,6 +47,7 @@ _REASONS = {"DESIGN_CONTEXT_RETRY_REQUIRED", "TOOL_RAW_OUTPUT_MISSING", "TOOL_TR
             "TOOL_DECLARED_TRUNCATED", "REQUIRED_ROOT_TOOLS_MISSING", "ROOT_PNG_UNVERIFIED",
             "ROOT_METADATA_UNVERIFIED", "TRANSPORT_EOF", "TRANSPORT_BYTE_LIMIT", "TRANSPORT_INVALID_JSON", "PROMPT_STOP_INCOMPLETE"}
 _REASONS.update({"TOOL_OFFLOAD_BARRIER_PENDING", "TOOL_OFFLOAD_BARRIER_CHANGED"})
+_REASONS.update({"SUPPLEMENTAL_SCHEMA_UNVERIFIED", "SUPPLEMENTAL_TOOLS_UNOBSERVED"})
 _OFFLOAD_PHASES = ("path-metadata", "path-relative", "path-validation", "file-open", "file-stat", "file-validation",
                    "file-read", "utf8-decode", "utf16-measure", "length-validation")
 _OFFLOAD_BOOLS = {"sessionIdTypeValid", "pathUnderHomeRoot", "sessionMatches", "toolOutputsSegmentMatches",

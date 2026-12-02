@@ -86,6 +86,14 @@ class SourceSection(BaseModel):
     text: str = Field(max_length=250_000)
 
 
+class AnalysisSourceReceipt(NodeFields):
+    schemaVersion: StrictInt = Field(ge=1, le=1)
+    snapshotId: str = Field(pattern=r"^[a-f0-9]{64}$")
+    sourceDigest: str = Field(pattern=r"^[a-f0-9]{64}$")
+    dimensions: Dimensions
+    imageSha256: str = Field(pattern=r"^[a-f0-9]{64}$")
+
+
 class GenerationFields(NodeFields):
     name: str = Field(pattern=r"^nextBss[A-Z][a-zA-Z0-9]{0,72}$")
     local: StrictBool = False
@@ -97,6 +105,7 @@ class GenerationFields(NodeFields):
     sourceSections: list[SourceSection] = Field(default_factory=list)
     capturedContext: list[SourceSection] = Field(default_factory=list, max_length=41)
     sourceContext: dict | None = None
+    analysisSourceReceipt: AnalysisSourceReceipt | None = None
     historyTables: list[dict] = Field(default_factory=list, max_length=1500)
     reviewedAnalysis: dict | None = None
     version: str = Field(pattern=r"^\d+(?:\.\d+)+$")
@@ -239,6 +248,10 @@ def _review_plan(args: GenerationFields, template: PromptTemplate) -> str:
         source["figmaRestSnapshot" if args.sourceKind == "figma-rest" else "localSource"] = source_for_prompt(prompt_source_context(args.sourceContext, args.novaContract))
     else:
         source["figmaContext"] = [section.model_dump() for section in (args.capturedContext or args.sourceSections)]
+        if args.analysisSourceReceipt is not None:
+            source["mcpVisualReference"] = {**args.analysisSourceReceipt.model_dump(),
+                "role": "VISUAL_REFERENCE_ONLY", "revisionVerified": False, "scaleVerified": False,
+                "identityStyleBehaviorProof": False}
     if args.historyTables and (not args.local or (args.sourceContext or {}).get("historyTables") != args.historyTables):
         source["historyTables"] = args.historyTables
     return template.render(version=args.version, component_variants=args.componentVariants, source=_json(source))

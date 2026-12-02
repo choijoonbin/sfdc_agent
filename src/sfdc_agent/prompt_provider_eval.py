@@ -33,6 +33,8 @@ def _check_evidence(operation: str, fields: dict[str, Any]) -> None:
     if operation in {"screen.review-plan", *_REVIEWED}:
         if not (evidence.get("sourceContext") or evidence.get("capturedContext") or evidence.get("sourceSections")):
             raise ValueError("Screen tasks require captured Figma evidence.")
+    if operation == "screen.review-plan" and evidence.get("analysisSourceReceipt") is not None:
+        raise ValueError("Use the source-bound image transport to evaluate an analysis visual reference.")
     if operation in {"screen.plan", "screen.plan.repair"} and not evidence.get("source"):
         raise ValueError("A Screen plan requires captured Figma evidence.")
 

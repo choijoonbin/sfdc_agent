@@ -113,6 +113,7 @@ class ExecutionContext:
     node_id: str | None = None
     figma_authorization: dict = field(default_factory=dict)
     source_acquisition: str | None = None
+    mcp_analysis_image_source: dict | None = None
     events: list = field(default_factory=list)
     sequence: int = 0
 
@@ -156,6 +157,7 @@ class ExecutionContext:
 
     async def close(self):
         self.closed = True
+        self.mcp_analysis_image_source = None
         async def cleanup():
             await asyncio.gather(*(session.close() for session in self.sessions), return_exceptions=True)
             self.sessions.clear()

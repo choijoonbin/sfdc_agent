@@ -18,7 +18,7 @@ from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt
 MAX_IMAGE_BYTES = 6 * 1024 * 1024
 MAX_IMAGE_DIMENSION = 8192
 MAX_IMAGE_PIXELS = 16 * 1024 * 1024
-_OPERATIONS = frozenset({"screen.generate", "screen.repair"})
+_OPERATIONS = frozenset({"screen.generate", "screen.repair", "screen.review-plan"})
 _SIGNATURE = b"\x89PNG\r\n\x1a\n"
 
 
@@ -153,9 +153,11 @@ def _dimension_pair(dimensions, binding):
 def validate_image_input(png, binding, *, operation, fields, context=None) -> ImageInput | None:
     """Fail before a model call on absent, altered, or cross-source image evidence."""
     if png is None and binding is None:
+        if operation == "screen.review-plan" and isinstance(fields, dict) and fields.get("analysisSourceReceipt") is not None:
+            raise ValueError("An analysis visual reference requires its captured PNG and binding.")
         return None
     if png is None or binding is None or operation not in _OPERATIONS or not isinstance(fields, dict):
-        raise ValueError("Only source-bound Screen generation and repair accept PNG input.")
+        raise ValueError("Only source-bound Screen analysis, generation and repair accept PNG input.")
     binding = binding if isinstance(binding, ImageBinding) else ImageBinding.model_validate(binding)
     if not isinstance(png, str) or len(png) > ((MAX_IMAGE_BYTES + 2) // 3) * 4:
         raise ValueError("The reference PNG exceeds the supported size.")
@@ -167,6 +169,10 @@ def validate_image_input(png, binding, *, operation, fields, context=None) -> Im
     evidence = fields.get("evidence") if operation == "screen.repair" else fields
     if not isinstance(evidence, dict):
         raise ValueError("Missing original image evidence.")
+    if operation == "screen.review-plan":
+        from .mcp_analysis_image import validate_mcp_analysis_binding
+        validate_mcp_analysis_binding(evidence, binding, context)
+        return ImageInput(content, binding)
     reviewed = evidence.get("reviewedAnalysis")
     source = reviewed.get("source") if isinstance(reviewed, dict) else None
     if not isinstance(source, dict) or reviewed.get("sourceDigest") != binding.analysisSourceDigest:
