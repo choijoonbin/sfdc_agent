@@ -66,6 +66,26 @@ def direct_rest_analysis():
 
 
 class ScreenAnalysisContractTests(unittest.TestCase):
+    def test_private_source_blob_replaces_inline_plan_and_is_bound_to_the_execution_scope(self):
+        record = checkpoint()
+        payload = request(record)
+        del record['input']['plan']
+        blob = {'schemaVersion': 1, 'sha256': '1' * 64, 'sizeBytes': 1024,
+                **{key: payload['executionScope'][key] for key in ('tenantId', 'workspaceId')}}
+        record['input']['screenInput']['sourceBlob'] = blob
+        payload['analysis'] = encoded(record)
+        self.assertEqual(ExecutionRequest.model_validate(payload)._screen_contract['sourceBlob'], blob)
+
+        for changed in ({'workspaceId': str(uuid4())}, {'tenantId': str(uuid4())}, {'sizeBytes': 18 * 1024 * 1024 + 4},
+                        {'sizeBytes': 1}, {'path': '/untrusted'}, {'sha256': '../unknown'}, {'schemaVersion': True}):
+            altered = deepcopy(record)
+            altered['input']['screenInput']['sourceBlob'].update(changed)
+            with self.subTest(changed=changed), self.assertRaises(ValidationError):
+                ExecutionRequest.model_validate({**payload, 'analysis': encoded(altered)})
+        record['input']['plan'] = 'simultaneous-opaque-plan'
+        with self.assertRaises(ValidationError):
+            ExecutionRequest.model_validate({**payload, 'analysis': encoded(record)})
+
     def test_direct_rest_frame_explicit_same_id_uses_the_real_analysis_request_and_output_shape(self):
         record, payload = direct_rest_analysis()
         actual = ExecutionRequest.model_validate(payload)

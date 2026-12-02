@@ -12,6 +12,7 @@ from .logical_scope_contract import validate_logical_scope, validate_scope_revie
 _HASH = re.compile(r'^[a-f0-9]{64}$')
 _ENGINES = {'NOVA', 'KIRO'}
 _MAX_BYTES = 3 * 1024 * 1024
+_MAX_SOURCE_BLOB_BYTES = 18 * 1024 * 1024
 _ACTUAL = {'REST_FIRST': {'REST', 'LOCAL_FILE'}, 'REST_ONLY': {'REST'},
            'MCP_ONLY': {'MCP'}, 'LOCAL_FILE': {'LOCAL_FILE'}}
 
@@ -162,7 +163,7 @@ def validate_checkpoint(payload, checkpoint):
         if contract is None:
             if ('allowedGenerationEngines' in analysis or 'generationOptions' in analysis or 'logicalScope' in analysis
                     or isinstance(record.get('input'), dict) and isinstance(record['input'].get('screenInput'), dict)
-                    and 'logicalScopeSha256' in record['input']['screenInput'] or 'scopeReview' in record):
+                    and {'logicalScopeSha256', 'sourceBlob'}.intersection(record['input']['screenInput']) or 'scopeReview' in record):
                 raise _invalid()
             return None
         source_input = record.get('input', {})
@@ -188,17 +189,28 @@ def validate_checkpoint(payload, checkpoint):
             raise _invalid()
         planning_selection = validate_planning_selection(analysis, captured, payload.sourceReference, getattr(payload, 'renderNodeId', None))
         logical_scope = validate_logical_scope(analysis, captured)
-        scope_review = validate_scope_review(logical_scope, getattr(payload, 'scopeReview', None)) if payload.operation == 'GENERATE' else None
+        scope_review = (validate_scope_review(logical_scope, getattr(payload, 'scopeReview', None), for_generation=True)
+                        if payload.operation == 'GENERATE' else None)
         actual, storage = contract['actualAcquisition'], captured.get('sourceStorage')
+        blob = captured.get('sourceBlob')
+        if 'sourceBlob' in captured and (not isinstance(blob, dict)
+                or set(blob) != {'schemaVersion', 'tenantId', 'workspaceId', 'sha256', 'sizeBytes'}
+                or type(blob['schemaVersion']) is not int or blob['schemaVersion'] != 1
+                or blob['tenantId'] != str(payload.executionScope.tenantId)
+                or blob['workspaceId'] != str(payload.executionScope.workspaceId)
+                or not _hash(blob['sha256']) or type(blob['sizeBytes']) is not int
+                or not 0 < blob['sizeBytes'] <= _MAX_SOURCE_BLOB_BYTES or blob['sizeBytes'] % 4
+                or 'plan' in source_input or 'snapshot' in captured or storage not in {'nova-plan', 'snapshot'}):
+            raise _invalid()
         if actual == 'MCP':
             if ('sceneSha256' in contract or storage != 'mcp-evidence' or not isinstance(source_input.get('mcpSource'), dict)
                     or source_input['mcpSource'].get('snapshotId') != contract['sourceDigest']):
                 raise _invalid()
         elif storage == 'nova-plan':
-            if not isinstance(source_input.get('plan'), str) or not source_input['plan']:
+            if blob is None and (not isinstance(source_input.get('plan'), str) or not source_input['plan']):
                 raise _invalid()
         elif storage == 'snapshot':
-            if not isinstance(captured.get('snapshot'), str) or not captured['snapshot']:
+            if blob is None and (not isinstance(captured.get('snapshot'), str) or not captured['snapshot']):
                 raise _invalid()
         else:
             raise _invalid()
@@ -230,6 +242,7 @@ def validate_checkpoint(payload, checkpoint):
         image_source = _planning_image_source(analysis, captured, payload.sourceReference, planning_selection)
         return {'analysisDigest': analysis['digest'], 'engines': tuple(engines), 'contract': contract,
                 'logicalScope': logical_scope, 'scopeReview': scope_review,
+                **({'sourceBlob': blob} if blob else {}),
                 **({'planningImageSource': image_source} if image_source else {})}
     except (KeyError, TypeError, AttributeError, UnicodeError, json.JSONDecodeError, RecursionError, ValueError):
         raise _invalid() from None

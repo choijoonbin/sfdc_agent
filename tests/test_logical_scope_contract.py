@@ -27,6 +27,9 @@ def scope_record():
             'captured': captured, 'eligible': captured, 'renderNodeType': 'FRAME',
             **({'sourceSha256': str(index + 1) * 64} if captured else {'outlineSha256': '3' * 64}),
             'evidence': [{'kind': 'prototype' if index == 1 else 'source-node', 'nodeId': f'17:{index + 1}'}]})
+    scope['edges'].append({'id': 'open-popup', 'fromMemberId': '17:1', 'toMemberId': '17:2', 'sourceNodeId': '17:4',
+                           'trigger': 'CLICK', 'action': 'OVERLAY', 'status': 'source-evidence', 'executable': True,
+                           'evidence': [{'kind': 'prototype', 'nodeId': '17:4'}]})
     record['analysis']['logicalScope'] = scope
     record['analysis']['source'].update(fileKey='Fixture', nodeId='17:1')
     record['analysis']['contract']['logicalScopeSha256'] = scope['scopeDigest']
@@ -84,7 +87,7 @@ class LogicalScopeContractTests(unittest.TestCase):
             with self.subTest(review=altered), self.assertRaises(ValueError):
                 validate_scope_review(self.scope, altered)
 
-    def test_user_can_classify_captured_candidate_without_creating_source_evidence(self):
+    def test_historical_candidate_can_be_read_but_cannot_start_generation(self):
         member = self.scope['members'][2]
         member.update(captured=True, eligible=True, sourceSha256='4' * 64)
         self.scope['collection']['capturedMemberCount'] = 3
@@ -92,8 +95,18 @@ class LogicalScopeContractTests(unittest.TestCase):
         review['decisions'][2].update(included=True, role='state')
         result = validate_scope_review(self.scope, review)
         self.assertTrue(result['decisions'][2]['included'])
+        with self.assertRaisesRegex(ValueError, 'SCREEN_SCOPE_REVIEW_INVALID'):
+            validate_scope_review(self.scope, review, for_generation=True)
         self.assertEqual(member['role'], 'candidate')
         self.assertEqual(member['status'], 'review-required')
+
+    def test_popup_generation_needs_an_authored_case_or_reachable_surface_action(self):
+        self.assertEqual(validate_scope_review(self.scope, self.review, for_generation=True), self.review)
+        self.scope['edges'][0]['action'] = 'NAVIGATE'
+        with self.assertRaisesRegex(ValueError, 'SCREEN_SCOPE_REVIEW_INVALID'):
+            validate_scope_review(self.scope, self.review, for_generation=True)
+        self.scope['members'][1].update(status='review-required', evidence=[{'kind': 'planning-case', 'nodeId': '17:3'}])
+        self.assertEqual(validate_scope_review(self.scope, self.review, for_generation=True), self.review)
 
     def test_missing_changed_and_forged_review_fields_are_rejected(self):
         for review in (None, {}, {**self.review, 'scopeDigest': '0' * 64}, {**self.review, 'authorized': True}):
@@ -161,6 +174,7 @@ class LogicalScopeContractTests(unittest.TestCase):
         analysis = {'logicalScope': scope, 'contract': {'logicalScopeSha256': scope['scopeDigest']}, 'source': scope['source']}
         self.assertEqual(validate_logical_scope(analysis, {'logicalScopeSha256': scope['scopeDigest']}), scope)
         self.assertEqual(validate_scope_review(scope, golden['scopeReview']), golden['scopeReview'])
+        self.assertEqual(validate_scope_review(scope, golden['scopeReview'], for_generation=True), golden['scopeReview'])
         self.assertTrue(any(edge['action'] == 'OVERLAY' and edge['executable'] for edge in scope['edges']))
         self.assertTrue(any(edge['action'] == 'REFERENCE' and not edge['executable'] for edge in scope['edges']))
         changed = deepcopy(analysis)

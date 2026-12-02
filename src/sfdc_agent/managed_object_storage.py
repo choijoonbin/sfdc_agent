@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import stat
 from time import time
+from uuid import UUID
 
 from .strict_json import loads
 
@@ -18,6 +19,7 @@ _FIG_BYTES = 100 * 1024 * 1024
 _DESIGN_SOURCE_BYTES = 256 * 1024 * 1024
 _RELEASE_BYTES = 128 * 1024 * 1024
 _MANIFEST_BYTES = 4 * 1024 * 1024
+_SCREEN_SOURCE_BYTES = 18 * 1024 * 1024
 _CHUNK = 64 * 1024
 
 
@@ -50,6 +52,13 @@ def _json(bytes_):
     if not isinstance(value, dict):
         raise _invalid()
     return value
+
+
+def _screen_source_key(blob):
+    tenant, workspace = blob['tenantId'], blob['workspaceId']
+    if any(not isinstance(value, str) or str(UUID(value)) != value for value in (tenant, workspace)):
+        raise _invalid()
+    return _key(f"analysis-checkpoints-v1/{tenant}/{workspace}/{_digest(blob['sha256'])}")
 
 
 def _private_parent(path):
@@ -267,6 +276,24 @@ class ManagedObjectStorage:
                 raise ValueError("MANAGED_OBJECT_UPLOAD_FAILED") from None
             if self.read(area, key, len(value), checksum, deadline) != value:
                 raise _invalid()
+
+    def publish_screen_source(self, root, blob, deadline):
+        key = _screen_source_key(blob)
+        size = _integer(blob['sizeBytes'], _SCREEN_SOURCE_BYTES)
+        value = _local_bytes(Path(root) / key, size)
+        if len(value) != size or sha256(value).hexdigest() != blob['sha256']:
+            raise _invalid()
+        self.put_immutable('figma-sources', key, value, deadline)
+
+    def materialize_screen_source(self, root, blob, deadline):
+        key = _screen_source_key(blob)
+        path = Path(root)
+        # The Node reader verifies these owner directories are private.
+        for part in key.split('/')[:-1]:
+            path = path / part
+            path.mkdir(mode=0o700, exist_ok=True)
+        self.download('figma-sources', key, Path(root) / key, _SCREEN_SOURCE_BYTES,
+                      blob['sha256'], blob['sizeBytes'], deadline)
 
     def publish_output(self, directory, prefix, marker, expected_sha, *, analysis=False, deadline=None):
         directory = Path(directory).resolve(strict=True)

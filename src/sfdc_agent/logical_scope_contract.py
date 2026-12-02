@@ -5,6 +5,8 @@ import re
 
 _ROLES = {'base', 'state', 'popup', 'screen', 'candidate'}
 _STATUSES = {'source-evidence', 'review-required'}
+_SURFACE_ROLES = {'state', 'popup'}
+_SURFACE_ACTIONS = {'OVERLAY', 'SWAP', 'CHANGE_TO'}
 _PRIVATE = {'accesstoken', 'refreshtoken', 'authorization', 'credentials', 'credential', 'clientsecret',
             'cookie', 'setcookie', 'sessionid', 'password', 'environment', 'privatekey', 'apikey', 'checkpoint',
             'rawdocument', 'figmadocument', 'sourcesnapshot', 'authoredtext', 'hiddenauthoredtext', 'rawprompt', 'prompttraces'}
@@ -132,7 +134,28 @@ def validate_logical_scope(analysis, captured):
     return scope
 
 
-def validate_scope_review(scope, review):
+def _has_planning_case(member):
+    return any(item['kind'] == 'planning-case' for item in member['evidence'])
+
+
+def _selectable_members(scope):
+    captured = {member['id']: member for member in scope['members']
+                if member['captured'] and member['eligible'] and member['role'] in _SURFACE_ROLES}
+    selectable = {scope['baseMemberId'], *(member_id for member_id, member in captured.items()
+                                          if _has_planning_case(member))}
+    for _ in captured:
+        before = len(selectable)
+        for edge in scope['edges']:
+            target = captured.get(edge['toMemberId'])
+            if (edge['fromMemberId'] in selectable and edge['executable'] and edge['status'] == 'source-evidence'
+                    and edge['action'] in _SURFACE_ACTIONS and target and target['status'] == 'source-evidence'):
+                selectable.add(target['id'])
+        if len(selectable) == before:
+            break
+    return selectable
+
+
+def validate_scope_review(scope, review, *, for_generation=False):
     if scope is None:
         if review is not None:
             raise _invalid('SCREEN_SCOPE_REVIEW_INVALID')
@@ -150,12 +173,16 @@ def validate_scope_review(scope, review):
                 or item['memberId'] in decisions or type(item.get('included')) is not bool or item.get('role') not in _ROLES):
             raise _invalid('SCREEN_SCOPE_REVIEW_INVALID')
         decisions[item['memberId']] = item
+    selectable = _selectable_members(scope) if for_generation else set()
     normalized = []
     for member in scope['members']:
         choice = decisions.pop(member['id'], None)
+        locked_role = member['role'] in _SURFACE_ROLES and (member['status'] == 'source-evidence'
+            or _has_planning_case(member))
         if (choice is None or member['id'] == scope['baseMemberId'] and (not choice['included'] or choice['role'] != 'base')
                 or member['id'] != scope['baseMemberId'] and choice['role'] == 'base'
-                or member['status'] == 'source-evidence' and member['role'] in {'state', 'popup'} and choice['role'] != member['role']
+                or locked_role and choice['role'] != member['role']
+                or for_generation and (choice['role'] != member['role'] or choice['included'] and member['id'] not in selectable)
                 or choice['included'] and (not member['captured'] or not member['eligible'] or choice['role'] not in {'base', 'state', 'popup'})):
             raise _invalid('SCREEN_SCOPE_REVIEW_INVALID')
         normalized.append({'memberId': member['id'], 'included': choice['included'], 'role': choice['role']})

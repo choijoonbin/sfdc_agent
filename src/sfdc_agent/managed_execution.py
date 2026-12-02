@@ -23,6 +23,7 @@ from .managed_analysis_output import output_directory, verify as verify_analysis
 from .kiro_readiness import AUTH_ERROR_CODES
 from .managed_object_storage import ManagedObjectStorage, storage_io
 from .screen_prompt_context import SCREEN_PROMPT_CONTEXT_CAPABILITY_VERSION
+from .screen_analysis_contract import validate_checkpoint as validate_screen_checkpoint
 
 from .strict_json import decode_json as _decode_json, encode_json as _encode_json
 
@@ -181,10 +182,22 @@ async def _execute(payload: ExecutionRequest) -> ExecutionResult:
                 async with execution_progress(payload, runner_token(), timeout) as context:
                     environment = dict(provider_environment)
                     if storage:
+                        private_sources = Path(scratch).resolve(strict=True) / 'screen-sources'
+                        private_sources.mkdir(mode=0o700)
+                        environment['SFDC_SCREEN_SOURCE_BLOB_ROOT'] = str(private_sources)
                         saved_source=payload.operation=='GENERATE' and payload.kind=='SCREEN' and payload._screen_contract is not None
                         environment.update(await storage_io(storage.prepare, scratch, archive=None if saved_source else payload.archive,
                             release_id=payload.designReleaseId, manifest_sha=payload.designManifestSha256,
                             deadline=payload.deadlineEpochSeconds))
+                        blob = payload._screen_contract.get('sourceBlob') if saved_source else None
+                        if blob:
+                            try:
+                                await storage_io(storage.materialize_screen_source, private_sources, blob, payload.deadlineEpochSeconds)
+                            except TimeoutError:
+                                raise
+                            except (OSError, ValueError):
+                                raise WorkerExecutionFailure({"schemaVersion": 1, "code": "SOURCE_ACQUISITION_ARTIFACT_UNAVAILABLE",
+                                                              "stage": "source-preparation"}) from None
                     if payload.engine == 'KIRO':
                         environment['SFDC_MANAGED_KIRO_MODE'] = context.mode
                     if payload.operation == 'ANALYZE':
@@ -210,6 +223,16 @@ async def _execute(payload: ExecutionRequest) -> ExecutionResult:
                                                           "stage": "output-validation"}) from None
                         if storage:
                             context.phase('saving')
+                            if payload.kind == 'SCREEN':
+                                contract = validate_screen_checkpoint(payload, result.checkpoint)
+                                if (blob := (contract or {}).get('sourceBlob')):
+                                    try:
+                                        await storage_io(storage.publish_screen_source, private_sources, blob, payload.deadlineEpochSeconds)
+                                    except TimeoutError:
+                                        raise
+                                    except (OSError, ValueError):
+                                        raise WorkerExecutionFailure({"schemaVersion": 1, "code": "SOURCE_ACQUISITION_PERSIST_FAILED",
+                                                                      "stage": "source-preparation"}) from None
                             await storage_io(storage.publish_output, directory,
                                 f'analysis/{payload.jobId}/{payload.attempt}', 'manifest.json',
                                 result.analysisView.manifestSha256, analysis=True, deadline=payload.deadlineEpochSeconds)

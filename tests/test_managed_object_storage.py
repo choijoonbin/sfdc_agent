@@ -117,6 +117,30 @@ class ManagedObjectStorageTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse((self.root / "sources" / self.archive_key).exists())
         self.assertFalse(list(self.root.rglob("*.part")))
 
+    def test_screen_source_blob_survives_a_different_attempt_directory_and_rejects_tampering(self):
+        value = b"ZnJvemVuLXBhY2tlZC1wbGFu"
+        blob = {'tenantId': str(self.archive.tenantId), 'workspaceId': str(self.archive.workspaceId),
+                'sha256': digest(value), 'sizeBytes': len(value)}
+        relative = f"analysis-checkpoints-v1/{blob['tenantId']}/{blob['workspaceId']}/{blob['sha256']}"
+        producer, consumer = self.root / "producer", self.root / "consumer"
+        source = producer / relative
+        source.parent.mkdir(parents=True)
+        source.write_bytes(value)
+        self.storage.publish_screen_source(producer, blob, time() + 60)
+        self.storage.publish_screen_source(producer, blob, time() + 60)
+        self.assertEqual(len(self.client.writes), 1)
+        consumer.mkdir()
+        self.storage.materialize_screen_source(consumer, blob, time() + 60)
+        self.assertEqual((consumer / relative).read_bytes(), value)
+        self.assertEqual((consumer / relative).parent.stat().st_mode & 0o777, 0o700)
+        self.assertEqual((consumer / relative).stat().st_mode & 0o777, 0o600)
+        self.client.objects[self.storage.object_key("figma-sources", relative)] = b"Z" * len(value)
+        tampered = self.root / "tampered"
+        tampered.mkdir()
+        with self.assertRaises(ValueError):
+            self.storage.materialize_screen_source(tampered, blob, time() + 60)
+        self.assertFalse((tampered / relative).exists())
+
     def test_design_source_object_index_materializes_into_existing_node_path_contract(self):
         index = self.design_index()
         environment = self.prepare(design_sources=True)
@@ -260,7 +284,7 @@ class ManagedObjectStorageTests(unittest.IsolatedAsyncioTestCase):
             yield []
         @asynccontextmanager
         async def progress(*args):
-            yield SimpleNamespace(auth_error=None)
+            yield SimpleNamespace(provider_error=None, phase=lambda phase: None)
         async def process(binary, runner, scratch, timeout, request, environment):
             directory = Path(environment["SFDC_ANALYSIS_OUTPUT"])
             view = b'{}'
