@@ -53,7 +53,7 @@ def analysis_facts(payload: ExecutionRequest):
     root = analysis.get("source", {}).get("nodeId")
     if not isinstance(root, str) or not _NODE_ID.fullmatch(root):
         raise ValueError("LANGGRAPH_SOURCE_NODE_REQUIRED")
-    facts = {root: ["Approved Screen render root"]}
+    facts = {root: ["Reviewed render root. The pinned Screen input and component release authorize a review-only candidate."]}
     for field in ("mappings", "measuredMappings", "issues"):
         records = analysis.get(field)
         if not isinstance(records, list):
@@ -79,8 +79,12 @@ async def plan_with_kiro(context):
         "Available actions: READ_EVIDENCE (1-12 known target_ids), BUILD_CANDIDATE (1-12 known target_ids), "
         "VERIFY_CANDIDATE, REQUEST_REVIEW (registered question_id only), FINISH, HOLD. "
         "Inspect only useful source evidence. Do not repeat an unchanged candidate. "
+        "For a reviewed render root, inspect the most useful evidence once, then normally select BUILD_CANDIDATE. "
+        "Building a review-only candidate is a way to obtain missing compile and browser observations. "
+        "Preserve unresolved requirements as findings. The build step never grants Org access or a pass. "
         "Verify a candidate before completion. FINISH requires all six independent checks and a measured pixel result. "
-        "If an approval, a binding or evidence is missing, request a registered review or HOLD. "
+        "Ask for a registered review when a human decision is needed. Use HOLD if the approved scope cannot be safely "
+        "used or a verified candidate still lacks authoritative facts. Do not HOLD merely because it is not yet built. "
         "Never assume a business value, action or authorization.\n" + encode_json(value).decode()
     )
     if len(prompt.encode()) > 96_000:
