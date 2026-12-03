@@ -19,6 +19,8 @@ from .image_input import ImageBinding, validate_image_input
 from .kiro_screen_projection import prepare_screen_fields
 from .screen_prompt_context import ScreenPromptContext, SCREEN_PROMPT_CONTEXT_CAPABILITY_VERSION
 from .screen_analysis_protocol import screen_analysis_protocol_capability
+from .screen_input_event_protocol import (bind_session_input_event_protocol, input_event_protocol_capability,
+                                         input_event_protocol_receipt, render_input_event_protocol)
 from .prompt_registry import PROMPTS, RegistryError, runtime_release
 from .provider_capabilities import provider_receipt
 from .prompt_release_id import PromptReleaseId
@@ -249,6 +251,7 @@ async def start_session(request: Request):
     return {"id": session_id, "executionMode": session.execution_mode, "promptReleaseId": release.id,
             "imageInputContractVersion": 1, "mcpAnalysisImageInputContractVersion": 1,
             "screenAnalysisProtocolCapability": screen_analysis_protocol_capability(),
+            "screenInputEventProtocolCapability": input_event_protocol_capability(),
             "screenPromptContextEncodingVersion": SCREEN_PROMPT_CONTEXT_CAPABILITY_VERSION}
 
 
@@ -285,6 +288,7 @@ async def prompt_session(request: Request, session_id: str):
             if prompt.operation not in _HEADLESS_OPERATIONS[session.purpose]:
                 raise ValueError("Unsupported operation for the headless session.")
             _validate_headless_prompt(prompt)
+        input_event_protocol = bind_session_input_event_protocol(session, prompt.operation, prompt.fields)
         image = validate_image_input(prompt.png, prompt.imageBinding, operation=prompt.operation,
                                      fields=prompt.fields, context=context)
         prepared = await prepare_screen_fields(prompt.operation, prompt.fields)
@@ -296,6 +300,8 @@ async def prompt_session(request: Request, session_id: str):
         build_started = monotonic()
         with capture_prompt_run(prompt.operation) if owner or managed_capture else nullcontext() as prompt_run:
             text = prompt.build(templates=release.templates)
+            if input_event_protocol is not None:
+                text = render_input_event_protocol(text, input_event_protocol, prompt.operation)
         build_ms = max(0, round((monotonic() - build_started) * 1000))
     except (ValueError, UnicodeError, TypeError, KeyError):
         raise SessionError("KIRO_TASK_INVALID", "Kiro 작업 요청의 원본 데이터 형식이 올바르지 않습니다.") from None
@@ -342,6 +348,8 @@ async def prompt_session(request: Request, session_id: str):
     if prepared.prompt_context is not None:
         receipt['sourcePromptContext'] = dict(prepared.prompt_context.receipt)
     receipt.update(prompt._analysis_metadata)
+    if input_event_protocol is not None:
+        receipt['inputEventProtocol'] = input_event_protocol_receipt(input_event_protocol)
     if prompt_run is not None and owner is not None:
         request.app.state.prompt_run_values.save(owner, prompt_run, started=started, release=release, mode=execution_mode)
     if prompt_run is not None and managed_capture:

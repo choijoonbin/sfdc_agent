@@ -13,6 +13,7 @@ from .prompt_projection import source_for_prompt, contract_for_prompt
 from .screen_prompt_context import ScreenPromptContext
 from .screen_analysis_protocol import AnalysisProtocol, validate_analysis_protocol, render_analysis_protocol, analysis_protocol_receipt
 from .mcp_prompt_projection import project_mcp_source_sections
+from .screen_input_event_protocol import InputEventProtocol
 
 
 class TaskFields(BaseModel):
@@ -109,6 +110,7 @@ class GenerationFields(NodeFields):
     sourceContext: dict | None = None
     analysisSourceReceipt: AnalysisSourceReceipt | None = None
     analysisProtocol: AnalysisProtocol | None = None
+    inputEventProtocol: InputEventProtocol | None = None
     historyTables: list[dict] = Field(default_factory=list, max_length=1500)
     reviewedAnalysis: dict | None = None
     version: str = Field(pattern=r"^\d+(?:\.\d+)+$")
@@ -126,6 +128,8 @@ class GenerationFields(NodeFields):
     def reject_explicit_null_protocol(cls, value):
         if isinstance(value, dict) and "analysisProtocol" in value and value["analysisProtocol"] is None:
             raise ValueError("An explicit analysis protocol cannot silently use the legacy contract.")
+        if isinstance(value, dict) and "inputEventProtocol" in value and value["inputEventProtocol"] is None:
+            raise ValueError("An explicit input-event protocol cannot silently use the legacy contract.")
         return value
 
 
