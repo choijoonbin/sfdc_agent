@@ -46,6 +46,11 @@ def planner_for(*actions):
 
 READ = {"action": "READ_EVIDENCE", "target_ids": ["2:1"]}
 BUILD = {"action": "BUILD_CANDIDATE", "target_ids": ["2:1"]}
+PAIRED = ConversionLimits(max_model_calls=4, paired_native_budget=True)
+
+
+def build_and_verify(target):
+    return {"action": "BUILD_AND_VERIFY", "target_ids": [target]}
 
 
 class FakeTools:
@@ -172,6 +177,50 @@ class AutonomousConversionGraphTests(unittest.IsolatedAsyncioTestCase):
             scope(), "small-budget")
         self.assertEqual((result.status, result.hold_reason, result.model_calls, result.tool_calls), ("HELD", "MODEL_CALL_LIMIT", 2, 1))
         self.assertEqual([row[0] for row in tools.calls], ["read"])
+
+    async def test_native_four_call_ceiling_supports_two_model_directed_attempts(self):
+        def verify(candidate):
+            passed = candidate.artifact_id == "candidate-2"
+            return Verification(candidate_sha256=candidate.sha256, checks=checks(known_interactions=passed),
+                                pixel_difference=0.004)
+
+        tools = FakeTools(verify)
+        result = await AutonomousConversion(planner_for(build_and_verify("2:1"), build_and_verify("2:2")), tools,
+                                            limits=PAIRED).start(scope(), "four-call-repair")
+        self.assertEqual((result.status, result.model_calls, result.tool_calls), ("COMPLETED", 4, 6))
+        self.assertEqual(result.best_candidate, tools.candidates[1])
+        self.assertEqual([(row.action, row.outcome) for row in result.trace], [
+            ("READ_EVIDENCE", "recorded"), ("BUILD_CANDIDATE", "accepted"), ("VERIFY_CANDIDATE", "failed"),
+            ("READ_EVIDENCE", "recorded"), ("BUILD_CANDIDATE", "accepted"), ("VERIFY_CANDIDATE", "passed"),
+            ("CONTROL", "passed"),
+        ])
+
+    async def test_paired_mode_never_pays_for_a_finalize_or_accepts_an_unverified_candidate(self):
+        passed = await AutonomousConversion(planner_for(build_and_verify("2:1")), FakeTools(),
+                                            limits=PAIRED).start(scope(), "fast-pass")
+        self.assertEqual((passed.status, passed.model_calls, passed.tool_calls), ("COMPLETED", 2, 3))
+        tools = FakeTools(lambda candidate: Verification(candidate_sha256=candidate.sha256, checks=checks(browser=False),
+                                                         pixel_difference=0))
+        failed = await AutonomousConversion(planner_for(build_and_verify("2:1"), build_and_verify("2:2")), tools,
+                                            limits=PAIRED).start(scope(), "four-call-hold")
+        self.assertEqual((failed.status, failed.hold_reason, failed.model_calls), ("HELD", "MODEL_CALL_LIMIT", 4))
+        self.assertIsNone(failed.best_candidate)
+
+    async def test_paired_compound_action_is_scoped_and_cannot_bypass_required_review(self):
+        denial_cases = [(ConversionLimits(), "2:1", "INVALID_MODEL_DECISION"), (PAIRED, "9:9", "EVIDENCE_OUTSIDE_SCOPE")]
+        for index, (limits, target, reason) in enumerate(denial_cases):
+            tools = FakeTools()
+            result = await AutonomousConversion(planner_for(build_and_verify(target)), tools,
+                                                limits=limits).start(scope(), f"paired-denied-{index}")
+            self.assertEqual((result.status, result.hold_reason, tools.calls), ("HELD", reason, []))
+        question = ReviewQuestion(question_id="trigger", target_id="2:2", prompt="검토할 조건을 선택하세요.",
+                                  options=[ReviewOption(choice_id="blank", label="미입력"),
+                                           ReviewOption(choice_id="invalid", label="형식 오류")])
+        request = {"action": "REQUEST_REVIEW", "question_id": "trigger"}
+        runner = AutonomousConversion(planner_for(build_and_verify("2:1"), request), FakeTools(), limits=PAIRED)
+        result = await runner.start(scope(review_questions=[question]), "paired-review")
+        self.assertEqual((result.status, result.model_calls), ("AWAITING_REVIEW", 3))
+        self.assertEqual(result.review_request.question, question)
 
     async def test_provider_timeout_stops_and_discards_provider_body(self):
         async def planner(_):

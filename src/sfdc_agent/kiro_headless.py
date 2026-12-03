@@ -18,6 +18,7 @@ from .image_input import ImageInput
 from .kiro_image_transport import (AGENT_NAME as IMAGE_AGENT_NAME, IMAGE_DELIVERY_STAGE,
                                    ImageDeliveryFailure, prepare_image_workspace, verify_image_delivery)
 from .kiro_processes import OwnedProcesses, ProcessCleanupError
+from .paired_kiro_budget import PairedKiroBudgetError, reserve_paired_kiro_turn
 from .provider_capabilities import cli_identity, provider_capabilities, provider_receipt, reported_stream_model
 from .provider_observation import StreamObservation, reported_usage
 
@@ -39,6 +40,7 @@ _FAILURE_CODES = frozenset({
     "KIRO_UNAVAILABLE", "KIRO_KEY_AUTH_REQUIRED", "KIRO_HEADLESS_FAILED", "KIRO_HEADLESS_INVALID",
     "KIRO_HEADLESS_INCOMPLETE", "KIRO_IMAGE_DELIVERY_UNVERIFIED", "KIRO_HEADLESS_TOOL_CALL", "KIRO_OUTPUT_TOO_LARGE", "KIRO_TIMEOUT",
     "KIRO_PROCESS_CLEANUP_FAILED", "KIRO_WORKSPACE_CLEANUP_FAILED",
+    "KIRO_EVAL_BUDGET_EXHAUSTED", "KIRO_EVAL_BUDGET_INVALID",
 })
 
 
@@ -390,6 +392,10 @@ class HeadlessKiroSession:
                 from .analysis_messages import AnalysisMessageObserver
                 observation = AnalysisMessageObserver(observation, callback)
             diagnostics = {"exit_status": None, "stdout_bytes": None, "parsed_events": 0}
+            try:
+                reserve_paired_kiro_turn()
+            except PairedKiroBudgetError as error:
+                raise SessionError(error.code, "비교 실험의 Kiro 호출 한도를 확인해 주세요.") from None
             status, output = await _execute(binary, args, workspace, env, remaining, prompt=transport_prompt, observation=observation)
             performance.update(observation.receipt())
             performance['modelProcessMs'] = max(0, round((loop.time() - model_started) * 1000))

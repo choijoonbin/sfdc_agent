@@ -17,6 +17,7 @@ from sfdc_agent.kiro_gateway import (
     end_session, kiro_lifespan, prompt_session, start_session,
 )
 from sfdc_agent.kiro_headless import HeadlessKiroSession, SessionError, parse_output, read_key
+from sfdc_agent.paired_kiro_budget import PAIRED_KIRO_BUDGET_ENV, PAIRED_KIRO_MAX_CALLS
 
 
 TEST_KEY = "ksk_synthetic_fixture_only"
@@ -188,6 +189,44 @@ class HeadlessProcessTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await session.close()
         self.assertFalse((directory / "model-started").exists())
+
+    async def test_paired_budget_counts_dispatches_and_blocks_the_fifth_chat(self):
+        output = stream(completed(finalText='{"ok":true}')).decode()
+        directory = self.fake_cli(f"""\
+            import os
+            import sys
+            from pathlib import Path
+            if sys.argv[1] == 'whoami':
+                print('Authenticated with API key')
+            else:
+                assert sys.argv[1] == 'chat'
+                assert {PAIRED_KIRO_BUDGET_ENV!r} not in os.environ
+                sys.stdin.read()
+                with Path(sys.argv[0]).with_name('started').open('a') as count:
+                    count.write('1\\n')
+                print({output!r}, end='')
+            """)
+        ledger_root = (directory / "paired-arm").resolve()
+        ledger_root.mkdir(mode=0o700)
+        with patch.dict(os.environ, {PAIRED_KIRO_BUDGET_ENV: str(ledger_root)}):
+            # Separate sessions stand in for the planner and worker gateway.
+            for _ in range(PAIRED_KIRO_MAX_CALLS):
+                session = HeadlessKiroSession(TEST_KEY)
+                try:
+                    result = await session.call("prompt", {"text": "fixture instruction"}, timeout=5)
+                    self.assertEqual(result["text"], '{"ok":true}')
+                finally:
+                    await session.close()
+            session = HeadlessKiroSession(TEST_KEY)
+            try:
+                with self.assertRaises(SessionError) as blocked:
+                    await session.call("prompt", {"text": "fixture instruction"}, timeout=5)
+                self.assertEqual(blocked.exception.code, "KIRO_EVAL_BUDGET_EXHAUSTED")
+            finally:
+                await session.close()
+        expected = b"1\n" * PAIRED_KIRO_MAX_CALLS
+        self.assertEqual((ledger_root / "model-turns").read_bytes(), expected)
+        self.assertEqual((directory / "started").read_bytes(), expected)
 
     async def test_closing_a_running_session_terminates_the_cli_process(self):
         directory = self.fake_cli("""\

@@ -22,6 +22,7 @@ from httpx import ASGITransport, AsyncClient
 from sfdc_agent import langgraph_screen_runs as runs
 from sfdc_agent import langgraph_screen_tools as tools
 from sfdc_agent.managed_contracts import ExecutionResult
+from sfdc_agent.paired_kiro_budget import PAIRED_KIRO_BUDGET_ENV
 from sfdc_agent.strict_json import encode_json
 from test_screen_analysis_contract import direct_rest_analysis, request as execution_request
 
@@ -198,6 +199,31 @@ class LangGraphScreenRouteTests(unittest.IsolatedAsyncioTestCase):
         stored.write_bytes(b"tampered")
         refused = await self.client.post(base + "/candidate", json={"executionScope": scope}, headers=HEADERS)
         self.assertEqual(refused.status_code, 404)
+
+    async def test_paired_policy_routes_combined_action_without_changing_public_trace(self):
+        value = request_payload()
+        scope = value["executionScope"]
+        regular = await self.start(value)
+        await self.get_run(f"{self.analysis_endpoint(value)}/{regular.json()['id']}", "COMPLETED", scope)
+        self.plan.reset_mock()
+        self.worker.reset_mock()
+        self.plan.side_effect = None
+        self.plan.return_value = {"action": "BUILD_AND_VERIFY", "target_ids": ["1:3"]}
+        budget = self.root / "paired-budget"
+        budget.mkdir(mode=0o700)
+        with patch.dict(os.environ, {PAIRED_KIRO_BUDGET_ENV: str(budget)}):
+            started = await self.start(value)
+            self.assertEqual(started.status_code, 202, started.text)
+            self.assertNotEqual(started.json()["id"], regular.json()["id"])
+            result = await self.get_run(f"{self.analysis_endpoint(value)}/{started.json()['id']}", "COMPLETED", scope)
+        self.assertEqual(result["metrics"]["modelCalls"], 2)
+        self.assertEqual([entry["action"] for entry in result["trace"]],
+                         ["READ_EVIDENCE", "BUILD_CANDIDATE", "VERIFY_CANDIDATE", "CONTROL"])
+        self.plan.assert_awaited_once()
+        context = self.plan.await_args.args[0]
+        self.assertTrue(context.paired_native_budget)
+        self.assertEqual(context.remaining_model_calls, 3)
+        self.worker.assert_awaited_once()
 
     async def test_review_waits_without_generation_and_refuses_wrong_scope_or_replay(self):
         value = request_payload(review=True)

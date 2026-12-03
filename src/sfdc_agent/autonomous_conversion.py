@@ -16,12 +16,14 @@ from langgraph.types import Command, interrupt
 from langsmith import tracing_context
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError, model_validator
 
+from .paired_kiro_budget import PAIRED_KIRO_MAX_CALLS
+
 
 SafeId = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_][A-Za-z0-9_:.\-;]{0,127}$")]
 Sha256 = Annotated[str, StringConstraints(pattern=r"^[a-f0-9]{64}$")]
 Summary = Annotated[str, StringConstraints(min_length=1, max_length=1200)]
 Action = Literal[
-    "READ_EVIDENCE", "BUILD_CANDIDATE", "VERIFY_CANDIDATE", "REQUEST_REVIEW", "FINISH", "HOLD"
+    "READ_EVIDENCE", "BUILD_CANDIDATE", "VERIFY_CANDIDATE", "REQUEST_REVIEW", "FINISH", "HOLD", "BUILD_AND_VERIFY"
 ]
 Status = Literal["RUNNING", "AWAITING_REVIEW", "COMPLETED", "HELD"]
 
@@ -82,6 +84,13 @@ class ConversionLimits(Value):
     max_tool_calls: int = Field(default=8, ge=1, le=16)
     max_seconds: float = Field(default=240, gt=0, le=900)
     review_ttl_seconds: int = Field(default=86400, ge=1, le=604800)
+    paired_native_budget: bool = False
+
+    @model_validator(mode="after")
+    def natural_baseline_budget(self) -> ConversionLimits:
+        if self.paired_native_budget and self.max_model_calls != PAIRED_KIRO_MAX_CALLS:
+            raise ValueError("paired comparison uses the native baseline call ceiling")
+        return self
 
 
 class Decision(Value):
@@ -91,7 +100,7 @@ class Decision(Value):
 
     @model_validator(mode="after")
     def validate_fields(self) -> Decision:
-        if self.action in {"READ_EVIDENCE", "BUILD_CANDIDATE"}:
+        if self.action in {"READ_EVIDENCE", "BUILD_CANDIDATE", "BUILD_AND_VERIFY"}:
             if not self.target_ids or len(set(self.target_ids)) != len(self.target_ids) or self.question_id:
                 raise ValueError("invalid selected evidence")
         elif self.action == "REQUEST_REVIEW":
@@ -191,6 +200,7 @@ class PlannerContext(Value):
     trace: list[TraceEntry]
     remaining_model_calls: int
     remaining_tool_calls: int
+    paired_native_budget: bool = False
 
 
 Planner = Callable[[PlannerContext], Awaitable[Decision | Mapping]]
@@ -263,6 +273,7 @@ def _planner_context(state: _State) -> PlannerContext:
         "review_resolutions": state["review_resolutions"], "trace": state["trace"],
         "remaining_model_calls": state["limits"]["max_model_calls"] - state["model_calls"] - 1,
         "remaining_tool_calls": state["limits"]["max_tool_calls"] - state["tool_calls"],
+        "paired_native_budget": state["limits"].get("paired_native_budget", False),
     })
 
 
@@ -280,15 +291,17 @@ class AutonomousConversion:
         graph.add_node("READ_EVIDENCE", self._read_evidence)
         graph.add_node("BUILD_CANDIDATE", self._build_candidate)
         graph.add_node("VERIFY_CANDIDATE", self._verify_candidate)
+        graph.add_node("BUILD_AND_VERIFY", self._build_and_verify)
         graph.add_node("prepare_review", self._prepare_review)
         graph.add_node("review", self._review)
         graph.add_node("FINISH", self._finish)
         graph.add_edge(START, "decide")
         graph.add_conditional_edges("decide", self._route, {
             "READ_EVIDENCE": "READ_EVIDENCE", "BUILD_CANDIDATE": "BUILD_CANDIDATE",
+            "BUILD_AND_VERIFY": "BUILD_AND_VERIFY",
             "VERIFY_CANDIDATE": "VERIFY_CANDIDATE", "REQUEST_REVIEW": "prepare_review", "FINISH": "FINISH", "end": END,
         })
-        for node in ("READ_EVIDENCE", "BUILD_CANDIDATE", "VERIFY_CANDIDATE", "review"):
+        for node in ("READ_EVIDENCE", "BUILD_CANDIDATE", "VERIFY_CANDIDATE", "BUILD_AND_VERIFY", "review"):
             graph.add_conditional_edges(node, self._continue_or_end, {"decide": "decide", "end": END})
         graph.add_conditional_edges("prepare_review", self._review_or_end, {"review": "review", "end": END})
         graph.add_edge("FINISH", END)
@@ -399,6 +412,8 @@ class AutonomousConversion:
             return _held(state, "REPEATED_EVIDENCE", usage, action=decision.action)
         if decision.action == "BUILD_CANDIDATE" and not targets <= known:
             return _held(state, "EVIDENCE_REQUIRED", usage, action=decision.action)
+        if decision.action == "BUILD_AND_VERIFY" and not state["limits"].get("paired_native_budget", False):
+            return _held(state, "INVALID_MODEL_DECISION", usage)
         if decision.action == "VERIFY_CANDIDATE" and not state.get("candidate"):
             return _held(state, "CANDIDATE_REQUIRED", usage, action=decision.action)
         if decision.action == "VERIFY_CANDIDATE" and state.get("verification"):
@@ -499,6 +514,33 @@ class AutonomousConversion:
             result.update(best_candidate=candidate.model_dump(mode="json"), best_verification=observed)
         return result
 
+    async def _build_and_verify(self, state: _State) -> dict:
+        """Evaluation only: one planner selection, one build, and mandatory verification."""
+        if held := self._permit_tool(state, "BUILD_CANDIDATE", model=True):
+            return held
+        decision = state["decision"]
+        known = {fact["target_id"] for fact in state["facts"]}
+        missing = set(decision["target_ids"]) - known
+        if state["limits"]["max_tool_calls"] - state["tool_calls"] < 2 + bool(missing):
+            return _held(state, "TOOL_CALL_LIMIT")
+        updates = await self._read_evidence(state) if missing else {}
+        if updates.get("status") == "HELD":
+            return updates
+        # Keep the original model-chosen anchors through the mandatory tool chain.
+        built = await self._build_candidate({**state, **updates, "decision": decision})
+        updates.update(built)
+        if updates.get("status") == "HELD" or "candidate" not in built:
+            return updates
+        observed = await self._verify_candidate({**state, **updates})
+        updates.update(observed)
+        # Do not spend an extra model call to restate an independent success.
+        # This CONTROL closure is distinguishable from a model's FINISH.
+        if updates.get("status") != "HELD" and observed.get("best_verification"):
+            current = {**state, **updates}
+            if not self._unresolved_reviews(current):
+                updates.update(await self._finish(current, action="CONTROL"))
+        return updates
+
     async def _prepare_review(self, state: _State) -> dict:
         requested = state["decision"]["question_id"]
         scope = ConversionScope.model_validate(state["scope"])
@@ -531,18 +573,21 @@ class AutonomousConversion:
                 "seen_candidates": [],
                 "trace": _trace(state, "REVIEW_RESPONSE", "recorded", targets=[request.question.target_id])}
 
-    async def _finish(self, state: _State) -> dict:
-        if _remaining(state) <= 0:
-            return _held(state, "TIME_LIMIT", action="FINISH")
+    @staticmethod
+    def _unresolved_reviews(state: _State):
         scope = ConversionScope.model_validate(state["scope"])
-        unresolved = [question for question in scope.review_questions
-                      if question.required and question.question_id not in state["review_resolutions"]]
-        if unresolved:
-            return _held(state, "REVIEW_REQUIRED", action="FINISH")
+        return [question for question in scope.review_questions
+                if question.required and question.question_id not in state["review_resolutions"]]
+
+    async def _finish(self, state: _State, *, action: TraceAction = "FINISH") -> dict:
+        if _remaining(state) <= 0:
+            return _held(state, "TIME_LIMIT", action=action)
+        if self._unresolved_reviews(state):
+            return _held(state, "REVIEW_REQUIRED", action=action)
         if not state.get("best_candidate") or not state.get("best_verification"):
-            return _held(state, "INDEPENDENT_VERIFICATION_REQUIRED", action="FINISH")
+            return _held(state, "INDEPENDENT_VERIFICATION_REQUIRED", action=action)
         best = Candidate.model_validate(state["best_candidate"])
         verification = Verification.model_validate(state["best_verification"])
         if not verification.passed or verification.candidate_sha256 != best.sha256:
-            return _held(state, "INDEPENDENT_VERIFICATION_REQUIRED", action="FINISH")
-        return {"status": "COMPLETED", "decision": None, "trace": _trace(state, "FINISH", "passed", candidate_sha256=best.sha256)}
+            return _held(state, "INDEPENDENT_VERIFICATION_REQUIRED", action=action)
+        return {"status": "COMPLETED", "decision": None, "trace": _trace(state, action, "passed", candidate_sha256=best.sha256)}

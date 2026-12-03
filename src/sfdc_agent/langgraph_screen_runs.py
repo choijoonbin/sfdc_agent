@@ -25,6 +25,7 @@ from .managed_contracts import ExecutionRequest
 from .managed_execution import _check_component_library_configuration, _check_kiro_configuration
 from .managed_execution_progress import ExecutionScope
 from .managed_http import authorize_request, parse_request, runner_configuration
+from .paired_kiro_budget import PAIRED_KIRO_MAX_CALLS, paired_kiro_budget_enabled
 from .strict_json import decode_json, encode_json
 
 router = APIRouter(prefix="/internal/v1/langgraph-screen", include_in_schema=False)
@@ -33,6 +34,15 @@ _tasks: dict[UUID, asyncio.Task] = {}
 _BUDGET = ConversionLimits(max_model_calls=10, max_tool_calls=8, max_seconds=240)
 _AMBIGUITY_CODES = {"SCREEN_PLANNING_CASE_TRIGGER_REVIEW", "SCREEN_BUSINESS_BEHAVIOR_REQUIRED",
                     "SCREEN_OPTION_SOURCE_REQUIRED", "KIRO_SCREEN_BEHAVIOR_UNCONFIRMED"}
+
+
+def _conversion_limits() -> ConversionLimits:
+    if not paired_kiro_budget_enabled():
+        return _BUDGET
+    return ConversionLimits(**(_BUDGET.model_dump() | {
+        "max_model_calls": PAIRED_KIRO_MAX_CALLS,
+        "paired_native_budget": True,
+    }))
 
 
 class Start(BaseModel):
@@ -207,7 +217,7 @@ def _schedule(directory, analysis_id, run_id, payload, answer=None):
             tools = ScreenTools(payload, directory)
             scope = _graph_scope(payload, tools, run_id)
             async with AsyncSqliteSaver.from_conn_string(str(directory / "graph.sqlite3")) as checkpointer:
-                graph = AutonomousConversion(plan_with_kiro, tools, checkpointer=checkpointer, limits=_BUDGET)
+                graph = AutonomousConversion(plan_with_kiro, tools, checkpointer=checkpointer, limits=_conversion_limits())
                 result = await (graph.start(scope, str(run_id)) if answer is None else graph.resume(scope, str(run_id), answer))
             data = _public(analysis_id, run_id, result)
             latest = max(0, round(1000 * (time() - started)))
@@ -254,8 +264,9 @@ async def start(analysis_id: UUID, request: Request):
             or len(parse_qs(urlsplit(payload.sourceReference).query).get("version-id", ())) != 1):
         raise HTTPException(422, "LANGGRAPH_VERSIONED_SINGLE_SCREEN_REQUIRED")
     _check_component_library_configuration(payload)
+    budget_policy = ":native-four-call-comparison" if paired_kiro_budget_enabled() else ""
     run_id = uuid5(NAMESPACE_URL, f"sfdc-langgraph-v1:{scope.tenantId}:{scope.workspaceId}:{scope.actorUserId}:"
-                                  f"{analysis_id}:{payload.analysis['digest']}")
+                                  f"{analysis_id}:{payload.analysis['digest']}{budget_policy}")
     directory = root / str(run_id)
     if not directory.exists():
         await preflight_checkpoint(payload)
