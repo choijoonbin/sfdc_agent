@@ -167,7 +167,7 @@ def _requires_remote_figma(payload: ExecutionRequest) -> bool:
             and (payload.sourceAcquisition in {'REST_FIRST','REST_ONLY'} or not payload.archive))
 
 
-async def _execute(payload: ExecutionRequest) -> ExecutionResult:
+async def _execute(payload: ExecutionRequest, *, graph_focus: list[str] | None = None) -> ExecutionResult:
     provider_environment = remote_figma_environment(payload.executionScope, **figma_arguments(payload, "EXECUTION")) if _requires_remote_figma(payload) else {}
     binary, runner, physical = _runner_configuration()
     timeout = _execution_budget(payload, physical)
@@ -181,6 +181,10 @@ async def _execute(payload: ExecutionRequest) -> ExecutionResult:
                 encoded = _encode_json(payload.model_dump(mode="json", exclude_none=True, exclude={"figmaConnection"}))
                 async with execution_progress(payload, runner_token(), timeout) as context:
                     environment = dict(provider_environment)
+                    if graph_focus is not None:
+                        if payload.kind != 'SCREEN' or payload.engine != 'KIRO' or not payload._screen_contract:
+                            raise ValueError('LANGGRAPH_SCREEN_CHECKPOINT_REQUIRED')
+                        environment['SFDC_LANGGRAPH_SCREEN_FOCUS'] = _encode_json(graph_focus).decode()
                     if storage:
                         private_sources = Path(scratch).resolve(strict=True) / 'screen-sources'
                         private_sources.mkdir(mode=0o700)

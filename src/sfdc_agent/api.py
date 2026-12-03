@@ -1,5 +1,6 @@
 """Loopback API for interactive model sessions and background pilot runs."""
 
+import os
 import re
 import sqlite3
 from contextlib import asynccontextmanager
@@ -51,6 +52,9 @@ app.include_router(managed_design_router)
 app.include_router(managed_views_router)
 app.include_router(managed_execution_progress_router)
 app.include_router(managed_figma_mcp_router)
+if os.environ.get("SFDC_LANGGRAPH_SCREEN_ROOT"):
+    from .langgraph_screen_runs import router as langgraph_screen_router
+    app.include_router(langgraph_screen_router)
 app.add_exception_handler(SessionError, error_response)
 app.add_exception_handler(FigmaProviderScopeError, figma_scope_response)
 app.add_middleware(ManagedModeBoundary)

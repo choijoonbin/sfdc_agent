@@ -2,7 +2,7 @@
 
 import json
 from collections.abc import Mapping
-from typing import Literal
+from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, StrictBool, StrictInt, model_validator
 
@@ -111,6 +111,9 @@ class GenerationFields(NodeFields):
     analysisSourceReceipt: AnalysisSourceReceipt | None = None
     analysisProtocol: AnalysisProtocol | None = None
     inputEventProtocol: InputEventProtocol | None = None
+    graphFocus: list[Annotated[str, Field(pattern=r"^I?\d+:\d+(?:;\d+:\d+)*$", max_length=128)]] | None = Field(
+        default=None, min_length=1, max_length=12
+    )
     historyTables: list[dict] = Field(default_factory=list, max_length=1500)
     reviewedAnalysis: dict | None = None
     version: str = Field(pattern=r"^\d+(?:\.\d+)+$")
@@ -343,6 +346,17 @@ def build_screen_task(operation: str, fields: dict, *, templates: Mapping[str, s
         prepared_context.matches(target.sourceContext)
         target._prompt_context = prepared_context
     text = build_prompt(args, PromptTemplate(operation, templates))
+    if operation == 'screen.generate' and isinstance(args, GenerationFields) and args.graphFocus is not None:
+        focus = args.graphFocus
+        known = {args.nodeId}
+        for node in (args.sourceContext or {}).get('nodes', []):
+            if isinstance(node, dict):
+                known.update(value for key in ('id', 'nodeId') if isinstance(value := node.get(key), str))
+        if len(set(focus)) != len(focus) or not set(focus) <= known:
+            raise ValueError('LANGGRAPH_SCREEN_FOCUS_OUTSIDE_SOURCE')
+        text += ('\n\n[langgraph-screen-focus-v1]\nInspect these registered nodes carefully while implementing '
+                 'the complete approved screen. Preserve all existing requirements, controls and source identities. '
+                 'The list is a prioritization hint only. Nodes: ' + json.dumps(focus) + '\n')
     if analysis_metadata is not None and isinstance(target, GenerationFields):
         analysis_metadata.update(target._analysis_metadata)
     return text
