@@ -14,7 +14,8 @@ from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 
 from sfdc_agent.autonomous_conversion import (
     AutonomousConversion, Candidate, ConversionLimits, ConversionScope, Evidence, Finding,
-    ReviewAnswer, ReviewOption, ReviewQuestion, Verification, VerificationChecks,
+    RepairExpectation, RepairFailure, RepairObservation, ReviewAnswer, ReviewOption, ReviewQuestion, Verification,
+    VerificationChecks,
 )
 
 
@@ -47,6 +48,7 @@ def planner_for(*actions):
 READ = {"action": "READ_EVIDENCE", "target_ids": ["2:1"]}
 BUILD = {"action": "BUILD_CANDIDATE", "target_ids": ["2:1"]}
 PAIRED = ConversionLimits(max_model_calls=4, paired_native_budget=True)
+SCOPED = ConversionLimits(max_model_calls=4, max_seconds=420, paired_native_budget=True, scoped_repair=True)
 
 
 def build_and_verify(target):
@@ -75,6 +77,108 @@ class FakeTools:
         self.calls.append(("verify", candidate.artifact_id, step_id))
         return self.verify(candidate) if self.verify else Verification(
             candidate_sha256=candidate.sha256, checks=checks(), pixel_difference=0.004)
+
+
+def repair_failure(node="2:2", actual="ROOT_EVENT_MISSING"):
+    return RepairFailure(code="INPUT_ROOT_EVENT", nodeId=node,
+                         expected=RepairExpectation(kind="root-screenchange", valueType="string"),
+                         actual=RepairObservation(kind=actual))
+
+
+class ScopedTools(FakeTools):
+    def __init__(self, *, admission=None, initial=None, patch=None):
+        self.admission = admission
+        self.initial = initial or {"checks": checks(browser=False, known_interactions=False),
+                                   "repairable_failures": [repair_failure()]}
+        self.patch = patch or {"checks": checks()}
+        super().__init__(self.report)
+
+    def admission_hold(self):
+        return self.admission
+
+    def report(self, candidate):
+        fields = {"pixel_difference": 0.004} | (self.initial if candidate == self.candidates[0] else self.patch)
+        return Verification(candidate_sha256=candidate.sha256, **fields)
+
+    async def repair_candidate(self, scope, previous, failures, step_id):
+        self.calls.append(("repair", previous.sha256, failures))
+        patched = Candidate(artifact_id="patched", sha256=digest("patched-artifact"))
+        self.candidates.append(patched)
+        return patched
+
+
+class ScopedRepairGraphTests(unittest.IsolatedAsyncioTestCase):
+    async def test_admission_source_or_library_gap_uses_no_model(self):
+        for reason in ("REPAIR_SOURCE_EVIDENCE_REQUIRED", "REPAIR_COMMON_LIBRARY_EVIDENCE_REQUIRED"):
+            tools = ScopedTools(admission=reason)
+            result = await AutonomousConversion(planner_for(), tools, limits=SCOPED).start(scope(), reason)
+            self.assertEqual((result.status, result.hold_reason, result.model_calls), ("HELD", reason, 0))
+            self.assertEqual(tools.calls, [])
+
+    async def test_first_candidate_pass_uses_normal_builder_and_independent_gate(self):
+        tools = ScopedTools(initial={"checks": checks()})
+        result = await AutonomousConversion(planner_for(), tools, limits=SCOPED).start(scope(), "scoped-pass")
+        self.assertEqual((result.status, result.model_calls), ("COMPLETED", 1))
+        self.assertEqual([call[0] for call in tools.calls], ["read", "build", "verify"])
+        self.assertEqual(result.best_candidate, tools.candidates[0])
+
+    async def test_single_confirmed_failure_passes_exact_previous_candidate_to_patch_once(self):
+        tools = ScopedTools()
+        result = await AutonomousConversion(planner_for(), tools, limits=SCOPED).start(scope(), "scoped-patch")
+        self.assertEqual((result.status, result.model_calls), ("COMPLETED", 2))
+        self.assertEqual([call[0] for call in tools.calls], ["read", "build", "verify", "repair", "verify"])
+        self.assertEqual(tools.calls[3], ("repair", tools.candidates[0].sha256, [repair_failure()]))
+        self.assertEqual(result.best_candidate, tools.candidates[1])
+        self.assertIn("REPAIR_CANDIDATE", [item.action for item in result.trace])
+
+    async def test_scoped_planner_cannot_choose_a_full_regeneration_or_a_non_failing_node(self):
+        initial = {"checks": checks(browser=False), "repairable_failures": [repair_failure(), repair_failure("2:3")]}
+        for index, decision in enumerate(({"action": "BUILD_AND_VERIFY", "target_ids": ["2:1"]},
+                                          {"action": "REPAIR_CANDIDATE", "target_ids": ["2:1"]},
+                                          {"action": "REPAIR_CANDIDATE", "target_ids": ["2:3"]})):
+            tools = ScopedTools(initial=initial)
+            result = await AutonomousConversion(planner_for(decision), tools, limits=SCOPED).start(
+                scope(anchors=["2:1", "2:2", "2:3"]), f"scoped-choice-{index}")
+            if index == 2:
+                self.assertEqual((result.status, result.model_calls), ("COMPLETED", 3))
+                self.assertEqual(tools.calls[3][2], [repair_failure("2:3")])
+            else:
+                self.assertEqual((result.status, result.hold_reason, result.model_calls), ("HELD", "INVALID_MODEL_DECISION", 2))
+                self.assertEqual([call[0] for call in tools.calls], ["read", "build", "verify"])
+
+    async def test_unknown_mixed_evidence_and_focus_contamination_never_authorize_patch(self):
+        cases = [({"checks": checks(components=False), "repairable_failures": [repair_failure()]},
+                  "REPAIR_COMMON_LIBRARY_EVIDENCE_REQUIRED"),
+                 ({"checks": checks(browser=False)}, "REPAIR_CODE_EVIDENCE_REQUIRED"),
+                 ({"checks": checks(browser=False), "repairable_failures": [repair_failure(actual="UNEXPECTED_ROOT_EVENT")]},
+                  "REPAIR_CODE_EVIDENCE_REQUIRED"),
+                 ({"checks": checks(browser=False), "repairable_failures": [repair_failure()],
+                   "repair_hold_reason": "REPAIR_SOURCE_EVIDENCE_REQUIRED"}, "REPAIR_SOURCE_EVIDENCE_REQUIRED")]
+        for index, (initial, reason) in enumerate(cases):
+            tools = ScopedTools(initial=initial)
+            result = await AutonomousConversion(planner_for(), tools, limits=SCOPED).start(scope(), f"scoped-hold-{index}")
+            self.assertEqual((result.status, result.hold_reason, result.model_calls), ("HELD", reason, 1))
+            self.assertEqual([call[0] for call in tools.calls], ["read", "build", "verify"])
+
+    async def test_patch_regression_retains_previous_verification_and_no_download_candidate(self):
+        tools = ScopedTools(patch={"checks": checks(), "pixel_difference": 0.0041})
+        result = await AutonomousConversion(planner_for(), tools, limits=SCOPED).start(scope(), "scoped-regression")
+        self.assertEqual((result.status, result.hold_reason, result.model_calls), ("HELD", "REPAIR_REGRESSION", 2))
+        self.assertEqual(result.verification.candidate_sha256, tools.candidates[0].sha256)
+        self.assertFalse(result.verification.checks.browser)
+        self.assertIsNone(result.best_candidate)
+
+    async def test_code_patch_can_be_preserved_privately_while_global_visual_gate_stays_held(self):
+        tools = ScopedTools(initial={"checks": checks(components=False, browser=False, visual=False),
+                                     "repair_library_ready": True, "repairable_failures": [repair_failure()]},
+                            patch={"checks": checks(components=False, visual=False), "repair_library_ready": True,
+                                   "repair_verified_targets": ["2:2"]})
+        result = await AutonomousConversion(planner_for(), tools, limits=SCOPED).start(scope(), "partial-patch")
+        self.assertEqual((result.status, result.hold_reason, result.model_calls), ("HELD", "REPAIR_NOT_VERIFIED", 2))
+        self.assertEqual(result.verification.candidate_sha256, tools.candidates[1].sha256)
+        self.assertTrue(result.verification.checks.browser)
+        self.assertFalse(result.verification.checks.visual)
+        self.assertIsNone(result.best_candidate)
 
 
 class AutonomousConversionGraphTests(unittest.IsolatedAsyncioTestCase):

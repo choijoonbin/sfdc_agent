@@ -4,11 +4,16 @@ import base64
 import hashlib
 import os
 import re
+import stat
+from collections import Counter
 from pathlib import Path
 from time import time
+from typing import Literal
 from uuid import uuid4
 
-from .autonomous_conversion import Candidate, Evidence, Finding, Verification, VerificationChecks
+from pydantic import Field
+
+from .autonomous_conversion import Candidate, Evidence, Finding, RepairFailure, Sha256, Value, Verification, VerificationChecks
 from .kiro_headless import HeadlessKiroSession, read_key
 from .managed_contracts import ExecutionRequest, ExecutionResult
 from .managed_execution import _execute
@@ -17,6 +22,36 @@ from .strict_json import decode_json, encode_json
 _NODE_ID = re.compile(r"I?\d+:\d+(?:;\d+:\d+)*", re.ASCII)
 _CODE = re.compile(r"[A-Z][A-Z0-9_]{0,99}", re.ASCII)
 MAX_CANDIDATE_BYTES = 12 * 1024 * 1024
+MAX_REPAIR_BYTES = 4 * 1024 * 1024
+_SOURCE_GAPS = frozenset({
+    "DRAFT_ASSET_CONTENT_MISSING", "DRAFT_ASSET_UNVERIFIED",
+    "SCREEN_CONTROL_STATE_UNVERIFIED", "SCREEN_SCOPE_PARENT_CONTEXT_REVIEW", "SCREEN_OPTION_SOURCE_REQUIRED",
+    "SCREEN_PLANNING_CASE_TRIGGER_REVIEW", "SCREEN_BUSINESS_BEHAVIOR_REQUIRED", "KIRO_SCREEN_BEHAVIOR_UNCONFIRMED",
+})
+_LIBRARY_GAPS = frozenset({
+    "UNMAPPED_TABLE_SLOT", "UNMAPPED_LIBRARY_VARIANT", "UNMAPPED_COMPONENT", "UNMAPPED_COMPONENT_OVERRIDE",
+    "COMPONENT_RULE_MISMATCH", "CONTENT_RULE_MISMATCH", "SOURCE_AUTHORED_APPEARANCE_REVIEW_REQUIRED",
+})
+
+
+class DraftReceipt(Value):
+    schemaVersion: Literal[1]
+    analysisDigest: Sha256
+    sourceDigest: Sha256
+    scopeSha256: Sha256
+    entryName: str = Field(pattern=r"^[A-Za-z][A-Za-z0-9]{0,127}$")
+    text: str = Field(min_length=1, max_length=MAX_REPAIR_BYTES)
+    sha256: Sha256
+    protocol: dict
+    repairableFailures: list[RepairFailure] = Field(max_length=36)
+
+
+def _gap_reason(codes):
+    if codes & _SOURCE_GAPS:
+        return "REPAIR_SOURCE_EVIDENCE_REQUIRED"
+    if codes & _LIBRARY_GAPS:
+        return "REPAIR_COMMON_LIBRARY_EVIDENCE_REQUIRED"
+    return None
 
 
 def digest(value: bytes) -> str:
@@ -71,7 +106,21 @@ def analysis_facts(payload: ExecutionRequest):
 
 async def plan_with_kiro(context):
     # The model proposes one operation. The graph, not Kiro CLI, owns all tools.
-    value = context.model_dump(mode="json", exclude={"paired_native_budget"})
+    if context.scoped_repair:
+        permitted = [item.model_dump(mode="json") for item in context.verification.repairable_failures]
+        prompt = (
+            "Choose a bounded JavaScript input-event repair from the independently verified failures below. "
+            "Return exactly one JSON object: {\"action\":\"REPAIR_CANDIDATE\",\"target_ids\":[one to twelve permitted node IDs]} "
+            "or {\"action\":\"HOLD\"}. Only select node IDs in the supplied failure evidence. "
+            "Select the smallest coherent set that could pass the independent check. "
+            "Use HOLD if ordering or dependencies are unknown. Never generate code or request a full regeneration.\n"
+            + encode_json(permitted).decode()
+        )
+        return await _plan(prompt)
+    value = context.model_dump(mode="json", exclude={"paired_native_budget", "scoped_repair"})
+    if value['verification'] is not None:
+        for field in ('repairable_failures', 'repair_verified_targets', 'repair_hold_reason', 'repair_library_ready'):
+            value['verification'].pop(field, None)
     value["scope"]["anchors"] = value["scope"]["anchors"][:128]
     if context.paired_native_budget:
         build_instructions = (
@@ -97,6 +146,10 @@ async def plan_with_kiro(context):
         "used or a verified candidate still lacks authoritative facts. Do not HOLD merely because it is not yet built. "
         "Never assume a business value, action or authorization.\n" + encode_json(value).decode()
     )
+    return await _plan(prompt)
+
+
+async def _plan(prompt):
     if len(prompt.encode()) > 96_000:
         raise ValueError("LANGGRAPH_PLANNER_CONTEXT_LIMIT")
     session = HeadlessKiroSession(read_key(), purpose="screen")
@@ -130,6 +183,38 @@ def _checked_preview(result) -> bool:
         artifact = objects.get("managed-preview/objects/" + hash_value)
         if artifact is None or digest(base64.b64decode(artifact.base64, validate=True)) != hash_value:
             return False
+    return True
+
+
+def _checked_library(result, metadata, pin) -> bool:
+    if pin is None or pin.family != "NOVA_PUBLIC":
+        return False
+    deployment = _artifact(result, "managed-deployment.json") or {}
+    if (metadata.get("componentLibrary") != pin.model_dump(mode="json")
+            or deployment.get("componentLibrary") != metadata.get("componentLibrary")
+            or deployment.get("entryName") != metadata.get("entryName")):
+        return False
+    artifacts = {item.name: item for item in result.artifacts}
+    modules = deployment.get("modules")
+    if not isinstance(modules, list) or not modules or not all(isinstance(module, dict) for module in modules):
+        return False
+    names = {module.get("name") for module in modules if isinstance(module.get("name"), str)}
+    if len(names) != len(modules) or not any(module.get("role") == "ENTRY" and module.get("name") == deployment.get("entryName")
+                                              for module in modules):
+        return False
+    for module in modules:
+        files, dependencies = module.get("files"), module.get("dependencies")
+        if (not isinstance(dependencies, list) or not all(isinstance(dependency, str) and dependency in names for dependency in dependencies)
+                or not isinstance(files, list) or not files):
+            return False
+        for file in files:
+            if not isinstance(file, dict) or not isinstance(file.get("path"), str):
+                return False
+            path = file["path"]
+            item = artifacts.get(path)
+            if (not path.startswith(f"lwc/{module['name']}/") or item is None
+                    or digest(base64.b64decode(item.base64, validate=True)) != file.get("sha256")):
+                return False
     return True
 
 
@@ -188,14 +273,25 @@ def check_candidate(result: ExecutionResult, candidate_sha256, root: str, target
 
 
 class ScreenTools:
-    def __init__(self, payload: ExecutionRequest, directory: Path, *, execute_candidate=None):
+    def __init__(self, payload: ExecutionRequest, directory: Path, *, execute_candidate=None, scoped_repair=False):
         self.payload = payload
         self.directory = directory
         self.root, self.facts = analysis_facts(payload)
         raw = base64.b64decode(payload.analysis["bytes"], validate=True)
-        self.approved_source = decode_json(raw)["analysis"]["source"]
+        self.analysis = decode_json(raw)["analysis"]
+        self.approved_source = self.analysis["source"]
         self.execute_candidate = execute_candidate or _execute
+        self.scoped_repair = scoped_repair
         self.ends = time() + payload.timeoutSeconds
+        if scoped_repair:
+            self.ends = min(self.ends, payload.deadlineEpochSeconds, time() + 420)
+
+    def admission_hold(self):
+        # Advisory source rows may be resolved by the retained source compiler.
+        # An explicit review-required row must be decided before any dispatch.
+        return _gap_reason({item.get("code") for item in self.analysis.get("issues", [])
+                            if isinstance(item, dict) and item.get("requiresReview") is True
+                            and isinstance(item.get("code"), str)})
 
     async def read_evidence(self, scope, target_ids, step_id):
         return [Evidence(target_id=target, evidence_sha256=digest(self.facts[target].encode()),
@@ -206,6 +302,24 @@ class ScreenTools:
             raise ValueError("LANGGRAPH_EVIDENCE_SCOPE")
         if any(choice == "hold" for choice in review_resolutions.values()):
             raise ValueError("LANGGRAPH_REVIEW_HOLD")
+        if self.scoped_repair and (previous is not None or target_ids != [self.root]):
+            raise ValueError("LANGGRAPH_NO_FULL_REGENERATION")
+        return await self._execute_candidate(target_ids, step_id)
+
+    async def repair_candidate(self, scope, previous, failures, step_id):
+        if not self.scoped_repair or not failures:
+            raise ValueError("LANGGRAPH_REPAIR_EVIDENCE_REQUIRED")
+        result = self.result(previous)
+        receipt = self._bound_draft(previous, result)
+        available = self._repair_failures(receipt)
+        if not all(item in available for item in failures) or len(set(item.nodeId for item in failures)) > 12:
+            raise ValueError("LANGGRAPH_REPAIR_EVIDENCE_CHANGED")
+        focus = list(dict.fromkeys(item.nodeId for item in failures))
+        repair = {"schemaVersion": 1, "previousDraft": receipt.model_dump(mode="json"),
+                  "failures": [item.model_dump(mode="json") for item in failures], "focus": focus}
+        return await self._execute_candidate(focus, step_id, repair=repair)
+
+    async def _execute_candidate(self, target_ids, step_id, *, repair=None):
         slot = digest(step_id.encode())
         output = self.directory / f"candidate-{slot}.json"
         if output.is_file() and not output.is_symlink():
@@ -221,12 +335,70 @@ class ScreenTools:
             raise TimeoutError
         request = {**self.payload.model_dump(mode="json", exclude_none=True), "jobId": str(uuid4()),
                    "deadlineEpochSeconds": int(time()) + remaining, "timeoutSeconds": remaining}
-        candidate = await self.execute_candidate(ExecutionRequest.model_validate(request), graph_focus=target_ids)
+        options = {"graph_focus": target_ids}
+        draft = self.directory / f"draft-{slot}.json"
+        if self.scoped_repair:
+            options["graph_draft_output"] = draft
+        if repair is not None:
+            if len(encode_json(repair)) > MAX_REPAIR_BYTES:
+                raise ValueError("LANGGRAPH_REPAIR_EVIDENCE_SIZE")
+            repair_file = self.directory / f"repair-{slot}.json"
+            save_json(repair_file, repair)
+            options["graph_repair_path"] = repair_file
+        candidate = await self.execute_candidate(ExecutionRequest.model_validate(request), **options)
         encoded = encode_json(candidate.model_dump(mode="json", exclude_none=True))
         if len(encoded) > MAX_CANDIDATE_BYTES:
             raise ValueError("LANGGRAPH_CANDIDATE_SIZE")
+        pointer = Candidate(artifact_id=slot, sha256=digest(encoded))
+        if self.scoped_repair:
+            try:
+                draft_bytes = self._draft_bytes(draft)
+                self._validate_draft(draft_bytes, candidate)
+            except (OSError, ValueError):
+                # A compiled draft remains review evidence without authority to repair.
+                if repair is not None:
+                    raise ValueError("LANGGRAPH_REPAIRED_DRAFT_UNBOUND") from None
+            else:
+                save_json(self.directory / f"draft-binding-{slot}.json", {
+                    "candidateSha256": pointer.sha256, "draftSha256": digest(draft_bytes),
+                })
         save_json(output, candidate.model_dump(mode="json", exclude_none=True))
-        return Candidate(artifact_id=slot, sha256=digest(encoded))
+        return pointer
+
+    @staticmethod
+    def _draft_bytes(path: Path) -> bytes:
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as handle:
+            info = os.fstat(handle.fileno())
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077
+                    or info.st_nlink != 1 or not 0 < info.st_size <= MAX_REPAIR_BYTES):
+                raise ValueError("LANGGRAPH_DRAFT_STORE_INVALID")
+            raw = handle.read(MAX_REPAIR_BYTES + 1)
+            if len(raw) != info.st_size:
+                raise ValueError("LANGGRAPH_DRAFT_STORE_CHANGED")
+            return raw
+
+    def _validate_draft(self, raw, result):
+        receipt = DraftReceipt.model_validate(decode_json(raw))
+        expected_entry = (_artifact(result, "managed-result-meta.json") or {}).get("entryName")
+        if (receipt.analysisDigest != self.analysis.get("digest") or receipt.sourceDigest != self.analysis.get("sourceDigest")
+                or receipt.scopeSha256 != digest(encode_json(self.payload.scopeReview)) or receipt.entryName != expected_entry
+                or receipt.sha256 != digest(receipt.text.encode())):
+            raise ValueError("LANGGRAPH_DRAFT_SOURCE_BINDING")
+        return receipt
+
+    def _bound_draft(self, pointer, result):
+        raw = self._draft_bytes(self.directory / f"draft-{pointer.artifact_id}.json")
+        binding = self._draft_bytes(self.directory / f"draft-binding-{pointer.artifact_id}.json")
+        if decode_json(binding) != {"candidateSha256": pointer.sha256, "draftSha256": digest(raw)}:
+            raise ValueError("LANGGRAPH_DRAFT_CHANGED")
+        return self._validate_draft(raw, result)
+
+    def _repair_failures(self, receipt):
+        # Multi-field browser focus transitions can emit the previous field's event.
+        # That observation alone is insufficient to authorize a code mutation.
+        frequency = Counter(item.nodeId for item in receipt.repairableFailures)
+        return [item for item in receipt.repairableFailures if item.nodeId != self.root and item.nodeId in self.facts
+                and item.actual.kind != "UNEXPECTED_ROOT_EVENT" and frequency[item.nodeId] == 1]
 
     def result(self, candidate):
         if not re.fullmatch(r"[a-f0-9]{64}", candidate.artifact_id):
@@ -238,5 +410,39 @@ class ScreenTools:
         return ExecutionResult.model_validate(decode_json(raw))
 
     async def verify_candidate(self, scope, candidate, step_id):
-        return check_candidate(self.result(candidate), candidate.sha256, self.root, set(self.facts),
-                               self.approved_source, self.payload.designReleaseId)
+        result = self.result(candidate)
+        report = check_candidate(result, candidate.sha256, self.root, set(self.facts),
+                                 self.approved_source, self.payload.designReleaseId)
+        if not self.scoped_repair or report.passed:
+            return report
+        metadata = _artifact(result, "managed-result-meta.json") or {}
+        original = (_artifact(result, "managed-original-view.json") or {}).get("view", {})
+        visual = original.get("visualVerification") or {}
+        verified_library = _checked_library(result, metadata, self.payload.componentLibrary)
+        report = report.model_copy(update={"repair_library_ready": verified_library})
+        if (report.pixel_difference is None or visual.get("comparisonMode") != "official"
+                or not any(item.name == "source-reference.png" for item in result.artifacts)):
+            return report.model_copy(update={"repair_hold_reason": "REPAIR_SOURCE_EVIDENCE_REQUIRED"})
+        reason = _gap_reason({item.code for item in report.findings if item.blocking})
+        if reason:
+            return report.model_copy(update={"repair_hold_reason": reason})
+        try:
+            receipt = self._bound_draft(candidate, result)
+        except (OSError, ValueError):
+            return report.model_copy(update={"repair_hold_reason": "REPAIR_CODE_EVIDENCE_REQUIRED"})
+        failures = self._repair_failures(receipt)
+        event_receipt = original.get("inputEventVerification") or metadata.get("inputEventVerification") or {}
+        interaction_rows = [item for item in original.get("applyBlockers", []) if item.get("code") == "DRAFT_INTERACTION_UNVERIFIED"]
+        evidence_nodes = {item.nodeId for item in failures}
+        if any(item.get("reason") != "control-interaction" or item.get("nodeId") is not None and item.get("nodeId") not in evidence_nodes
+               for item in interaction_rows):
+            return report.model_copy(update={"repair_hold_reason": "REPAIR_SOURCE_EVIDENCE_REQUIRED"})
+        event_checks = event_receipt.get("checks")
+        verified_nodes = []
+        if (event_receipt.get("checksTruncated") is False and (event_receipt.get("coverage") or {}).get("truncated") is False
+                and isinstance(event_checks, list) and len(event_checks) <= 100):
+            verified_nodes = list(dict.fromkeys(item["nodeId"] for item in event_checks
+                                                if isinstance(item, dict) and isinstance(item.get("nodeId"), str)
+                                                and item["nodeId"] in self.facts and item.get("status") == "passed"))
+        return report.model_copy(update={"repairable_failures": failures if event_receipt.get("status") == "failed" else [],
+                                         "repair_verified_targets": verified_nodes})

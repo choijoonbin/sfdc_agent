@@ -167,7 +167,14 @@ def _requires_remote_figma(payload: ExecutionRequest) -> bool:
             and (payload.sourceAcquisition in {'REST_FIRST','REST_ONLY'} or not payload.archive))
 
 
-async def _execute(payload: ExecutionRequest, *, graph_focus: list[str] | None = None) -> ExecutionResult:
+async def _execute(payload: ExecutionRequest, *, graph_focus: list[str] | None = None,
+                   graph_draft_output: Path | None = None, graph_repair_path: Path | None = None) -> ExecutionResult:
+    if graph_draft_output is not None or graph_repair_path is not None:
+        if graph_focus is None or graph_draft_output is None or not all(
+            path.is_absolute() and path.resolve(strict=False) == path
+            for path in (graph_draft_output, graph_repair_path) if path is not None
+        ):
+            raise ValueError('LANGGRAPH_DRAFT_BRIDGE_INVALID')
     provider_environment = remote_figma_environment(payload.executionScope, **figma_arguments(payload, "EXECUTION")) if _requires_remote_figma(payload) else {}
     binary, runner, physical = _runner_configuration()
     timeout = _execution_budget(payload, physical)
@@ -185,6 +192,10 @@ async def _execute(payload: ExecutionRequest, *, graph_focus: list[str] | None =
                         if payload.kind != 'SCREEN' or payload.engine != 'KIRO' or not payload._screen_contract:
                             raise ValueError('LANGGRAPH_SCREEN_CHECKPOINT_REQUIRED')
                         environment['SFDC_LANGGRAPH_SCREEN_FOCUS'] = _encode_json(graph_focus).decode()
+                    if graph_draft_output is not None:
+                        environment['SFDC_LANGGRAPH_SCREEN_DRAFT_OUTPUT_PATH'] = str(graph_draft_output)
+                    if graph_repair_path is not None:
+                        environment['SFDC_LANGGRAPH_SCREEN_REPAIR_PATH'] = str(graph_repair_path)
                     if storage:
                         private_sources = Path(scratch).resolve(strict=True) / 'screen-sources'
                         private_sources.mkdir(mode=0o700)

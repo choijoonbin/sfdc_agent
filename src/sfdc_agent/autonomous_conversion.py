@@ -23,7 +23,8 @@ SafeId = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_][A-Za-z0-9_:.\-
 Sha256 = Annotated[str, StringConstraints(pattern=r"^[a-f0-9]{64}$")]
 Summary = Annotated[str, StringConstraints(min_length=1, max_length=1200)]
 Action = Literal[
-    "READ_EVIDENCE", "BUILD_CANDIDATE", "VERIFY_CANDIDATE", "REQUEST_REVIEW", "FINISH", "HOLD", "BUILD_AND_VERIFY"
+    "READ_EVIDENCE", "BUILD_CANDIDATE", "VERIFY_CANDIDATE", "REQUEST_REVIEW", "FINISH", "HOLD", "BUILD_AND_VERIFY",
+    "REPAIR_CANDIDATE",
 ]
 Status = Literal["RUNNING", "AWAITING_REVIEW", "COMPLETED", "HELD"]
 
@@ -85,11 +86,14 @@ class ConversionLimits(Value):
     max_seconds: float = Field(default=240, gt=0, le=900)
     review_ttl_seconds: int = Field(default=86400, ge=1, le=604800)
     paired_native_budget: bool = False
+    scoped_repair: bool = False
 
     @model_validator(mode="after")
     def natural_baseline_budget(self) -> ConversionLimits:
         if self.paired_native_budget and self.max_model_calls != PAIRED_KIRO_MAX_CALLS:
             raise ValueError("paired comparison uses the native baseline call ceiling")
+        if self.scoped_repair and (not self.paired_native_budget or self.max_seconds > 420):
+            raise ValueError("scoped repair requires the paired comparison ceiling")
         return self
 
 
@@ -100,7 +104,7 @@ class Decision(Value):
 
     @model_validator(mode="after")
     def validate_fields(self) -> Decision:
-        if self.action in {"READ_EVIDENCE", "BUILD_CANDIDATE", "BUILD_AND_VERIFY"}:
+        if self.action in {"READ_EVIDENCE", "BUILD_CANDIDATE", "BUILD_AND_VERIFY", "REPAIR_CANDIDATE"}:
             if not self.target_ids or len(set(self.target_ids)) != len(self.target_ids) or self.question_id:
                 raise ValueError("invalid selected evidence")
         elif self.action == "REQUEST_REVIEW":
@@ -141,15 +145,36 @@ class Finding(Value):
     blocking: bool = True
 
 
+class RepairExpectation(Value):
+    kind: Literal["root-screenchange"]
+    valueType: Literal["string", "boolean"]
+
+
+class RepairObservation(Value):
+    kind: Literal["ROOT_EVENT_MISSING", "ROOT_ORIGIN_INVALID", "PAYLOAD_INVALID", "VALUE_MISMATCH",
+                  "DUPLICATE_SAME_VALUE", "UNEXPECTED_ROOT_EVENT"]
+
+
+class RepairFailure(Value):
+    code: Literal["INPUT_ROOT_EVENT"]
+    nodeId: SafeId
+    expected: RepairExpectation
+    actual: RepairObservation
+
+
 class Verification(Value):
     candidate_sha256: Sha256
     checks: VerificationChecks
     findings: list[Finding] = Field(default_factory=list, max_length=120)
     pixel_difference: float | None = Field(default=None, ge=0, le=1, allow_inf_nan=False)
+    repairable_failures: list[RepairFailure] = Field(default_factory=list, max_length=36)
+    repair_verified_targets: list[SafeId] = Field(default_factory=list, max_length=100)
+    repair_hold_reason: SafeId | None = None
+    repair_library_ready: bool | None = None
 
     @property
     def passed(self) -> bool:
-        return self.checks.passed and self.pixel_difference is not None and not any(
+        return self.checks.passed and self.pixel_difference is not None and not self.repairable_failures and not any(
             finding.blocking for finding in self.findings
         )
 
@@ -201,6 +226,7 @@ class PlannerContext(Value):
     remaining_model_calls: int
     remaining_tool_calls: int
     paired_native_budget: bool = False
+    scoped_repair: bool = False
 
 
 Planner = Callable[[PlannerContext], Awaitable[Decision | Mapping]]
@@ -221,6 +247,11 @@ class ConversionTools(Protocol):
     ) -> Candidate: ...
 
     async def verify_candidate(self, scope: ConversionScope, candidate: Candidate, step_id: str) -> Verification: ...
+
+    def admission_hold(self) -> str | None: ...
+
+    async def repair_candidate(self, scope: ConversionScope, previous: Candidate,
+                               failures: list[RepairFailure], step_id: str) -> Candidate: ...
 
 
 class _State(TypedDict, total=False):
@@ -274,6 +305,7 @@ def _planner_context(state: _State) -> PlannerContext:
         "remaining_model_calls": state["limits"]["max_model_calls"] - state["model_calls"] - 1,
         "remaining_tool_calls": state["limits"]["max_tool_calls"] - state["tool_calls"],
         "paired_native_budget": state["limits"].get("paired_native_budget", False),
+        "scoped_repair": state["limits"].get("scoped_repair", False),
     })
 
 
@@ -295,7 +327,16 @@ class AutonomousConversion:
         graph.add_node("prepare_review", self._prepare_review)
         graph.add_node("review", self._review)
         graph.add_node("FINISH", self._finish)
-        graph.add_edge(START, "decide")
+        graph.add_node("scoped_initial", self._scoped_initial)
+        graph.add_node("scoped_choose", self._scoped_choose)
+        graph.add_node("scoped_apply", self._scoped_apply)
+        graph.add_conditional_edges(START, lambda state: "scoped_initial" if state["limits"].get("scoped_repair") else "decide",
+                                    {"scoped_initial": "scoped_initial", "decide": "decide"})
+        graph.add_conditional_edges("scoped_initial", lambda state: "scoped_choose" if state["status"] == "RUNNING" else "end",
+                                    {"scoped_choose": "scoped_choose", "end": END})
+        graph.add_conditional_edges("scoped_choose", lambda state: "scoped_apply" if state["status"] == "RUNNING" else "end",
+                                    {"scoped_apply": "scoped_apply", "end": END})
+        graph.add_edge("scoped_apply", END)
         graph.add_conditional_edges("decide", self._route, {
             "READ_EVIDENCE": "READ_EVIDENCE", "BUILD_CANDIDATE": "BUILD_CANDIDATE",
             "BUILD_AND_VERIFY": "BUILD_AND_VERIFY",
@@ -413,6 +454,8 @@ class AutonomousConversion:
         if decision.action == "BUILD_CANDIDATE" and not targets <= known:
             return _held(state, "EVIDENCE_REQUIRED", usage, action=decision.action)
         if decision.action == "BUILD_AND_VERIFY" and not state["limits"].get("paired_native_budget", False):
+            return _held(state, "INVALID_MODEL_DECISION", usage)
+        if decision.action == "REPAIR_CANDIDATE":
             return _held(state, "INVALID_MODEL_DECISION", usage)
         if decision.action == "VERIFY_CANDIDATE" and not state.get("candidate"):
             return _held(state, "CANDIDATE_REQUIRED", usage, action=decision.action)
@@ -540,6 +583,97 @@ class AutonomousConversion:
             if not self._unresolved_reviews(current):
                 updates.update(await self._finish(current, action="CONTROL"))
         return updates
+
+    async def _scoped_initial(self, state: _State) -> dict:
+        if reason := self.tools.admission_hold():
+            return _held(state, reason)
+        if self._unresolved_reviews(state):
+            return _held(state, "REVIEW_REQUIRED")
+        root = state["scope"]["anchors"][0]
+        return await self._build_and_verify({**state, "decision": {"action": "BUILD_AND_VERIFY", "target_ids": [root]}})
+
+    async def _scoped_choose(self, state: _State) -> dict:
+        if not state.get("candidate") or not state.get("verification"):
+            return _held(state, "REPAIR_CODE_EVIDENCE_REQUIRED")
+        observed = Verification.model_validate(state["verification"])
+        if not observed.checks.source:
+            return _held(state, "REPAIR_SOURCE_EVIDENCE_REQUIRED")
+        if observed.repair_hold_reason:
+            return _held(state, observed.repair_hold_reason)
+        if observed.repair_library_ready is False or (observed.repair_library_ready is None and not observed.checks.components):
+            return _held(state, "REPAIR_COMMON_LIBRARY_EVIDENCE_REQUIRED")
+        if not observed.checks.compile or not observed.repairable_failures:
+            return _held(state, "REPAIR_CODE_EVIDENCE_REQUIRED")
+        if any(item.actual.kind == "UNEXPECTED_ROOT_EVENT" for item in observed.repairable_failures):
+            return _held(state, "REPAIR_CODE_EVIDENCE_REQUIRED")
+        targets = list(dict.fromkeys(item.nodeId for item in observed.repairable_failures))
+        if not set(targets) <= set(state["scope"]["anchors"]) or state["scope"]["anchors"][0] in targets:
+            return _held(state, "EVIDENCE_OUTSIDE_SCOPE")
+        if len(targets) == 1:
+            return {"decision": {"action": "REPAIR_CANDIDATE", "target_ids": targets}}
+        if state["model_calls"] + 2 > state["limits"]["max_model_calls"] or _remaining(state) <= 0:
+            return _held(state, "MODEL_CALL_LIMIT" if _remaining(state) > 0 else "TIME_LIMIT")
+        started = monotonic()
+        usage = {"model_calls": state["model_calls"] + 1}
+        try:
+            async with asyncio.timeout(_remaining(state)):
+                decision = Decision.model_validate(await self.planner(_planner_context(state)))
+        except ValueError:
+            return _held(state, "INVALID_MODEL_DECISION", self._elapsed(state, started, usage))
+        except TimeoutError:
+            return _held(state, "TIME_LIMIT", self._elapsed(state, started, usage))
+        except Exception:
+            return _held(state, "MODEL_UNAVAILABLE", self._elapsed(state, started, usage))
+        usage = self._elapsed(state, started, usage)
+        if decision.action == "HOLD":
+            return _held(state, "MODEL_REQUESTED_HOLD", usage, action="HOLD")
+        if decision.action != "REPAIR_CANDIDATE" or not set(decision.target_ids) <= set(targets):
+            return _held(state, "INVALID_MODEL_DECISION", usage)
+        return {**usage, "decision": decision.model_dump(mode="json")}
+
+    async def _scoped_apply(self, state: _State) -> dict:
+        action = "REPAIR_CANDIDATE"
+        if held := self._permit_tool(state, action, model=True):
+            return held
+        if state["limits"]["max_tool_calls"] - state["tool_calls"] < 2:
+            return _held(state, "TOOL_CALL_LIMIT")
+        started = monotonic()
+        usage = {"model_calls": state["model_calls"] + 1, "tool_calls": state["tool_calls"] + 1}
+        prior = Candidate.model_validate(state["candidate"])
+        observed = Verification.model_validate(state["verification"])
+        targets = state["decision"]["target_ids"]
+        failures = [item for item in observed.repairable_failures if item.nodeId in targets]
+        try:
+            async with asyncio.timeout(_remaining(state)):
+                patched = Candidate.model_validate(await self.tools.repair_candidate(
+                    ConversionScope.model_validate(state["scope"]), prior, failures, _step_id(state, action)))
+        except TimeoutError:
+            return _held(state, "TIME_LIMIT", self._elapsed(state, started, usage), action=action)
+        except Exception:
+            return _held(state, "REPAIR_PATCH_UNAVAILABLE", self._elapsed(state, started, usage), action=action)
+        usage = self._elapsed(state, started, usage)
+        if patched.sha256 in state["seen_candidates"]:
+            return _held(state, "REPAIR_NOT_VERIFIED", usage, action=action)
+        proposed = {**state, **usage, "candidate": patched.model_dump(mode="json"), "verification": None,
+                    "trace": _trace(state, action, "accepted", targets=targets, candidate_sha256=patched.sha256)}
+        checked = {**proposed, **await self._verify_candidate(proposed)}
+        if checked["status"] == "HELD":
+            return {**checked, "candidate": state["candidate"], "verification": state["verification"]}
+        after = Verification.model_validate(checked["verification"])
+        after_checks = after.checks.model_dump()
+        regress = any(value and not after_checks[key] for key, value in observed.checks.model_dump().items())
+        worse_pixels = observed.pixel_difference is not None and (after.pixel_difference is None
+                                                                  or after.pixel_difference > observed.pixel_difference)
+        if regress or worse_pixels:
+            return {**checked, **_held(checked, "REPAIR_REGRESSION"), "candidate": state["candidate"],
+                    "verification": state["verification"], "best_candidate": None, "best_verification": None}
+        if not after.passed:
+            if (set(targets) <= set(after.repair_verified_targets) and after.checks.source and after.checks.compile
+                    and after.repair_library_ready and after.repair_hold_reason is None):
+                return {**checked, **_held(checked, "REPAIR_NOT_VERIFIED")}
+            return {**checked, **_held(checked, "REPAIR_NOT_VERIFIED"), "candidate": state["candidate"],
+                    "verification": state["verification"]}
+        return {**checked, **await self._finish(checked, action="CONTROL")}
 
     async def _prepare_review(self, state: _State) -> dict:
         requested = state["decision"]["question_id"]

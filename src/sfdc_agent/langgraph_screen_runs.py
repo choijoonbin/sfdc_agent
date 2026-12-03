@@ -34,9 +34,15 @@ _tasks: dict[UUID, asyncio.Task] = {}
 _BUDGET = ConversionLimits(max_model_calls=10, max_tool_calls=8, max_seconds=240)
 _AMBIGUITY_CODES = {"SCREEN_PLANNING_CASE_TRIGGER_REVIEW", "SCREEN_BUSINESS_BEHAVIOR_REQUIRED",
                     "SCREEN_OPTION_SOURCE_REQUIRED", "KIRO_SCREEN_BEHAVIOR_UNCONFIRMED"}
+_SCOPED_REPAIR_ENV = "SFDC_LANGGRAPH_SCOPED_REPAIR"
 
 
-def _conversion_limits() -> ConversionLimits:
+def _conversion_limits(payload: ExecutionRequest) -> ConversionLimits:
+    if os.environ.get(_SCOPED_REPAIR_ENV) == "1":
+        if not paired_kiro_budget_enabled():
+            raise HTTPException(503, "LANGGRAPH_SCOPED_REPAIR_BUDGET_REQUIRED")
+        return ConversionLimits(max_model_calls=PAIRED_KIRO_MAX_CALLS, max_tool_calls=8,
+                                max_seconds=min(420, payload.timeoutSeconds), paired_native_budget=True, scoped_repair=True)
     if not paired_kiro_budget_enabled():
         return _BUDGET
     return ConversionLimits(**(_BUDGET.model_dump() | {
@@ -190,6 +196,7 @@ def _require_review_window(directory, request_id):
 
 
 def _schedule(directory, analysis_id, run_id, payload, answer=None):
+    limits = _conversion_limits(payload)
     lease = open(directory / "lease", "ab", opener=_private_file)
     global_lease = open(directory.parent / "execution.lease", "ab", opener=_private_file)
     try:
@@ -214,10 +221,10 @@ def _schedule(directory, analysis_id, run_id, payload, answer=None):
     async def run():
         started = time()
         try:
-            tools = ScreenTools(payload, directory)
+            tools = ScreenTools(payload, directory, scoped_repair=limits.scoped_repair)
             scope = _graph_scope(payload, tools, run_id)
             async with AsyncSqliteSaver.from_conn_string(str(directory / "graph.sqlite3")) as checkpointer:
-                graph = AutonomousConversion(plan_with_kiro, tools, checkpointer=checkpointer, limits=_conversion_limits())
+                graph = AutonomousConversion(plan_with_kiro, tools, checkpointer=checkpointer, limits=limits)
                 result = await (graph.start(scope, str(run_id)) if answer is None else graph.resume(scope, str(run_id), answer))
             data = _public(analysis_id, run_id, result)
             latest = max(0, round(1000 * (time() - started)))
@@ -264,13 +271,16 @@ async def start(analysis_id: UUID, request: Request):
             or len(parse_qs(urlsplit(payload.sourceReference).query).get("version-id", ())) != 1):
         raise HTTPException(422, "LANGGRAPH_VERSIONED_SINGLE_SCREEN_REQUIRED")
     _check_component_library_configuration(payload)
-    budget_policy = ":native-four-call-comparison" if paired_kiro_budget_enabled() else ""
+    limits = _conversion_limits(payload)
+    budget_policy = (":scoped-repair-v1" if limits.scoped_repair else
+                     ":native-four-call-comparison" if limits.paired_native_budget else "")
     run_id = uuid5(NAMESPACE_URL, f"sfdc-langgraph-v1:{scope.tenantId}:{scope.workspaceId}:{scope.actorUserId}:"
                                   f"{analysis_id}:{payload.analysis['digest']}{budget_policy}")
     directory = root / str(run_id)
     if not directory.exists():
         await preflight_checkpoint(payload)
-        _check_kiro_configuration(request, payload)
+        if not limits.scoped_repair:
+            _check_kiro_configuration(request, payload)
     try:
         directory.mkdir(mode=0o700)
     except FileExistsError:
@@ -278,10 +288,12 @@ async def start(analysis_id: UUID, request: Request):
         _check_owner(directory, analysis_id, scope)
         return output(_read_status(directory, analysis_id, run_id))
     try:
-        tools = ScreenTools(payload, directory)
+        tools = ScreenTools(payload, directory, scoped_repair=limits.scoped_repair)
         if parse_qs(urlsplit(payload.sourceReference).query)["version-id"][0] != tools.approved_source.get("version"):
             raise ValueError("LANGGRAPH_SOURCE_VERSION_CHANGED")
-        _graph_scope(payload, tools, run_id)
+        graph_scope = _graph_scope(payload, tools, run_id)
+        if limits.scoped_repair and not tools.admission_hold() and not graph_scope.review_questions:
+            _check_kiro_configuration(request, payload)
         save_json(directory / "owner.json", {"analysisId": str(analysis_id), "scope": scope.model_dump(mode="json")})
         save_json(directory / "request.json", payload.model_dump(mode="json", exclude_none=True))
         _schedule(directory, analysis_id, run_id, payload)

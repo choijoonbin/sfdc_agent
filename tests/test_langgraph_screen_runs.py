@@ -23,7 +23,7 @@ from sfdc_agent import langgraph_screen_runs as runs
 from sfdc_agent import langgraph_screen_tools as tools
 from sfdc_agent.managed_contracts import ExecutionResult
 from sfdc_agent.paired_kiro_budget import PAIRED_KIRO_BUDGET_ENV
-from sfdc_agent.strict_json import encode_json
+from sfdc_agent.strict_json import decode_json, encode_json
 from test_screen_analysis_contract import direct_rest_analysis, request as execution_request
 
 
@@ -33,16 +33,21 @@ HEADERS = {"Authorization": f"Bearer {TOKEN}"}
 SOURCE = {"fileKey": "Fixture", "nodeId": "1:2", "version": "fixture-version"}
 RELEASE = "nextbss-1.9-" + "b" * 64
 PRIVATE_MESSAGE = "PRIVATE_FIXTURE_SOURCE_MUST_NEVER_BE_EXPOSED"
+LIBRARY = {"schemaVersion": 1, "family": "NOVA_PUBLIC", "libraryVersion": "1.0.0", "descriptorSha256": "a" * 64,
+           "contractSha256": "b" * 64, "moduleManifestSha256": "c" * 64, "tokenCssSha256": "d" * 64}
 
 
-def request_payload(*, review=False):
+def request_payload(*, review=False, hard_gap=None):
     record, _ = direct_rest_analysis()
     record["analysis"]["mappings"] = [{"nodeId": "1:3", "label": PRIVATE_MESSAGE, "component": "Input"}]
     if review:
         record["analysis"]["issues"] = [dict(nodeId="1:3", code="SCREEN_PLANNING_CASE_TRIGGER_REVIEW")]
+    if hard_gap:
+        record["analysis"]["issues"] = [dict(nodeId="1:3", code=hard_gap, requiresReview=True)]
     value = execution_request(record)
     value["sourceReference"] += "&version-id=fixture-version"
     value["designManifestSha256"] = "f" * 64
+    value["componentLibrary"] = LIBRARY
     return value
 
 
@@ -52,29 +57,36 @@ def artifact(name, value):
 
 
 def candidate(*, preview_name="managed-preview/manifest.json", source=None, review_handoff=False,
-              event_status="passed", blocker=None):
+              event_status="passed", blocker=None, event_blocker=False, publishing_status="passed", library=LIBRARY):
     names = {"metadata": "managed-result-meta.json", "original": "managed-original-view.json",
              "deployment": "managed-deployment.json"}
-    metadata = {"source": SOURCE if source is None else source, "standard": {"releaseId": RELEASE},
+    metadata = {"source": SOURCE if source is None else source, "standard": {"releaseId": RELEASE}, "entryName": "testScreen",
+                "componentLibrary": library,
                 "quality": {stage: {"status": "passed"} for stage in
                             ("source", "publishing", "technical", "interaction", "visual")}}
+    metadata["quality"]["publishing"]["status"] = publishing_status
     verification = {"status": "passed"}
     original = {"visualVerification": {"status": "passed", "comparisonMode": "official", "pixels": {"changedRatio": 0.004}},
                 "verification": verification, "inputEventVerification": {"status": event_status, "expectedCount": 1},
                 "applyBlockers": [dict(nodeId="9:9", code=blocker, message=PRIVATE_MESSAGE)] if blocker else []}
     if review_handoff:
         original["handoff"] = PRIVATE_MESSAGE
+    if event_blocker:
+        original["applyBlockers"].append({"code": "DRAFT_INTERACTION_UNVERIFIED", "reason": "control-interaction"})
     preview_assets = {path: f"compiled fixture {path}".encode()
                       for path in ("index.html", "engine.mjs", "mount.mjs", "font.woff2")}
     digests = {path: tools.digest(data) for path, data in preview_assets.items()}
     manifest = {"version": 1, "previews": [{"key": "default", "assets": digests}]}
+    output = {"lwc/testScreen/testScreen.js": b"fixture-bundle", "lwc/testScreen/testScreen.html": b"<template></template>"}
+    deployment = {"componentLibrary": library, "entryName": "testScreen", "modules": [
+        {"name": "testScreen", "role": "ENTRY", "dependencies": [],
+         "files": [{"path": name, "sha256": tools.digest(data)} for name, data in output.items()]}]}
     return ExecutionResult.model_validate({"status": "COMPLETED", "title": PRIVATE_MESSAGE, "artifacts": [
         artifact(names["metadata"], metadata), artifact(names["original"], {"view": original}),
-        artifact(names["deployment"], {"modules": [{"name": "testScreen"}]}), artifact(preview_name, manifest),
+        artifact(names["deployment"], deployment), artifact(preview_name, manifest),
         artifact("source-reference.png", b"controlled reference fixture"),
         *(artifact(f"managed-preview/objects/{tools.digest(data)}", data) for data in preview_assets.values()),
-        artifact("lwc/testScreen/testScreen.js", b"fixture-bundle"),
-        artifact("lwc/testScreen/testScreen.html", b"<template></template>"),
+        *(artifact(name, data) for name, data in output.items()),
         artifact("lwc/testScreen/../../other.js", b"not a download path"),
         artifact("analysis-secret.json", {"message": PRIVATE_MESSAGE}),
     ]})
@@ -224,6 +236,72 @@ class LangGraphScreenRouteTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(context.paired_native_budget)
         self.assertEqual(context.remaining_model_calls, 3)
         self.worker.assert_awaited_once()
+
+    def scoped_environment(self):
+        budget = self.root / "scoped-budget"
+        budget.mkdir(mode=0o700)
+        return patch.dict(os.environ, {PAIRED_KIRO_BUDGET_ENV: str(budget), "SFDC_LANGGRAPH_SCOPED_REPAIR": "1"})
+
+    async def test_missing_required_table_contract_holds_before_any_provider(self):
+        value = request_payload(hard_gap="UNMAPPED_TABLE_SLOT")
+        with self.scoped_environment():
+            started = await self.start(value)
+            self.assertEqual(started.status_code, 202, started.text)
+            result = await self.get_run(f"{self.analysis_endpoint(value)}/{started.json()['id']}", "HELD", value["executionScope"])
+        self.assertEqual(result["reason"], "REPAIR_COMMON_LIBRARY_EVIDENCE_REQUIRED")
+        self.assertEqual(result["metrics"]["modelCalls"], 0)
+        self.plan.assert_not_awaited()
+        self.worker.assert_not_awaited()
+        runs._check_kiro_configuration.assert_not_called()
+
+    async def test_confirmed_browser_failure_sends_private_exact_draft_and_current_failed_event(self):
+        value = request_payload()
+        failure = {"code": "INPUT_ROOT_EVENT", "nodeId": "1:3", "expected": {"kind": "root-screenchange", "valueType": "string"},
+                   "actual": {"kind": "ROOT_EVENT_MISSING"}}
+        supplied = []
+
+        async def execute(payload, *, graph_focus, graph_draft_output, graph_repair_path=None):
+            record = decode_json(base64.b64decode(payload.analysis["bytes"]))["analysis"]
+            raw_draft = "{" + ('\"draft\":\"retained exact fixture\"' if graph_repair_path is None else '\"draft\":\"patched fixture\"') + "}"
+            receipt = {"schemaVersion": 1, "analysisDigest": record["digest"], "sourceDigest": record["sourceDigest"],
+                       "scopeSha256": tools.digest(encode_json(payload.scopeReview)), "entryName": "testScreen",
+                       "text": raw_draft, "sha256": tools.digest(raw_draft.encode()), "protocol": {"fixture": True},
+                       "repairableFailures": [failure] if graph_repair_path is None else []}
+            tools.save_json(graph_draft_output, receipt)
+            supplied.append((graph_focus, receipt, decode_json(graph_repair_path.read_bytes()) if graph_repair_path else None))
+            return (candidate(event_status="failed", event_blocker=True, publishing_status="review-required")
+                    if graph_repair_path is None else candidate())
+
+        self.worker.side_effect = execute
+        with self.scoped_environment():
+            started = await self.start(value)
+            self.assertEqual(started.status_code, 202, started.text)
+            base = f"{self.analysis_endpoint(value)}/{started.json()['id']}"
+            result = await self.get_run(base, "COMPLETED", value["executionScope"])
+            zipped = await self.client.post(base + "/candidate", json={"executionScope": value["executionScope"]}, headers=HEADERS)
+        self.assertEqual(result["metrics"]["modelCalls"], 2)
+        self.assertEqual([line["action"] for line in result["trace"]],
+                         ["READ_EVIDENCE", "BUILD_CANDIDATE", "VERIFY_CANDIDATE", "REPAIR_CANDIDATE", "VERIFY_CANDIDATE", "CONTROL"])
+        self.assertEqual([entry[0] for entry in supplied], [["1:2"], ["1:3"]])
+        self.assertEqual(supplied[1][2], {"schemaVersion": 1, "previousDraft": supplied[0][1],
+                                         "failures": [failure], "focus": ["1:3"]})
+        self.assertNotIn("retained exact fixture", repr(result))
+        self.assertEqual(zipped.status_code, 200)
+        self.assertNotIn(b"retained exact fixture", zipped.content)
+        self.plan.assert_not_awaited()
+
+    async def test_repair_declined_without_trusted_draft_even_when_the_preview_reports_a_failure(self):
+        value = request_payload()
+        self.worker.return_value = candidate(event_status="failed")
+        with self.scoped_environment():
+            started = await self.start(value)
+            base = f"{self.analysis_endpoint(value)}/{started.json()['id']}"
+            result = await self.get_run(base, "HELD", value["executionScope"])
+        self.assertEqual(result["reason"], "REPAIR_CODE_EVIDENCE_REQUIRED")
+        self.assertEqual(result["metrics"]["modelCalls"], 1)
+        self.assertNotIn("candidate", result)
+        self.worker.assert_awaited_once()
+        self.plan.assert_not_awaited()
 
     async def test_review_waits_without_generation_and_refuses_wrong_scope_or_replay(self):
         value = request_payload(review=True)
