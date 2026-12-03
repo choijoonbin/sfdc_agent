@@ -277,7 +277,8 @@ async def prompt_session(request: Request, session_id: str):
     projection_started = monotonic()
     from .analysis_messages import OPERATIONS as message_operations, wrap_prompt, unwrap_result
     streamed_analysis = context is not None and prompt.operation in message_operations
-    if streamed_analysis:
+    generation_progress = context is not None and prompt.operation in {"screen.generate", "screen.repair", "story.generate"}
+    if streamed_analysis or generation_progress:
         context.phase('preparing-ai')
     try:
         if execution_mode == "headless":
@@ -304,6 +305,8 @@ async def prompt_session(request: Request, session_id: str):
         payload = text.encode()
         context.phase('analyzing')
         session.analysis_message = lambda message: context.ai_message(message, prompt.operation)
+    elif generation_progress:
+        context.phase('generating')
     if prepared.prompt_context is not None:
         logger.info("Screen prompt context %s %s %s", prompt.operation,
                     (fields.get('evidence') if prompt.operation == 'screen.repair' else fields).get('nodeId'),
@@ -316,6 +319,7 @@ async def prompt_session(request: Request, session_id: str):
             "text": text, "png": None, **({"image": image} if image is not None else {})})
         if streamed_analysis:
             result = {**result, 'text': unwrap_result(result['text'])}
+        if streamed_analysis or generation_progress:
             context.phase('validating')
     except (ValueError, KeyError, TypeError) as error:
         raise SessionError('KIRO_HEADLESS_INVALID', 'AI 분석 응답 형식을 확인할 수 없습니다.') from error

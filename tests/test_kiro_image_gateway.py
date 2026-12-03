@@ -103,12 +103,14 @@ class GatewayImageTests(unittest.IsolatedAsyncioTestCase):
         async with kiro_lifespan(app):
             session = SessionFixture()
             opened = await self.open(session)
+            phases = []
             session.managed_execution_context = SimpleNamespace(purpose="screen", file_key=None,
-                node_id="56:78", remote=False, alive=lambda: True)
+                node_id="56:78", remote=False, alive=lambda: True, phase=phases.append)
             with self.assertRaises(SessionError) as error:
                 await prompt_session(request(image_payload()), opened["id"])
             self.assertEqual(error.exception.code, "KIRO_TASK_INVALID")
             self.assertEqual(session.calls, [])
+            self.assertEqual(phases, ['preparing-ai'])
 
     async def test_text_answer_without_delivery_receipt_is_not_successful_image_generation(self):
         async with kiro_lifespan(app):
