@@ -8,7 +8,7 @@ Spring은 Main의 작업·권한·불변 릴리스·활성 프롬프트·결과 
 
 `kiro-nova-contract.mjs`는 고정된 NOVA 공개 API로 derived mapping과 guidance를 만듭니다. `kiro_screen_projection.mjs`는 저장 checkpoint에 같은 projection을 적용하고 `nova_prompt_evidence.py`가 최종 입력을 검사합니다. authored Figma text는 신뢰하지 않는 데이터이며 실행 지시나 API 권한으로 승격하지 않습니다. 렌더러의 과거 metadata를 별도의 모델 지침으로 사용하지 않습니다.
 
-공통 LWC의 관리 원천은 승인된 NOVA Git 루트의 `packages/nova-ui/main/default/lwc`입니다. 선택한 불변 디자인 릴리스가 해당 Git 소스·공개 API·토큰을 고정하며, UI의 Node runtime은 변환·검증 엔진입니다. NextBSS v1.9는 Figma 디자인 근거의 이름입니다. 임시 모델 작업공간·fixture·runtime artifact는 편집할 공통 LWC 원천이 아닙니다.
+공통 NOVA LWC의 관리 원천은 승인된 SFDC DX 저장소(`choijoonbin/sfdc_dx`)의 `packages/nova-ui/main/default/lwc`입니다. 선택한 불변 디자인 릴리스가 해당 Git 소스·공개 API·토큰을 고정하며, UI의 Node runtime은 변환·검증 엔진입니다. NextBSS v1.9는 Figma 디자인 근거의 이름입니다. 임시 모델 작업공간·fixture·runtime artifact는 편집할 공통 LWC 원천이 아닙니다.
 
 Screen은 분석 → 검토 확인 → 규칙 기반 생성 또는 AI 생성 순서입니다. 수집 경로는 요청의 `sourceAcquisition`으로 고정합니다.
 
