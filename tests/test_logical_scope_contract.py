@@ -72,6 +72,27 @@ class LogicalScopeContractTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     validate_logical_scope(altered['analysis'], altered['input']['screenInput'])
 
+    def test_parent_context_location_is_bounded_and_bound_to_its_gap(self):
+        frame = {'nodeId': '17:8', 'name': 'Planning Frame'}
+        body = {'nodeId': '17:1', 'name': 'Content'}
+        gap = {'code': 'SCREEN_SCOPE_PARENT_CONTEXT_REVIEW', 'nodeId': '17:1', 'location': {
+            'schemaVersion': 1, 'planningFrame': {**frame, 'bounds': {'x': -10, 'y': 0, 'width': 640, 'height': 480}},
+            'body': body, 'path': [frame, body],
+        }}
+        self.scope['gaps'].append(gap)
+        self.assertEqual(validate_logical_scope(self.record['analysis'], self.record['input']['screenInput']), self.scope)
+
+        mutations = [lambda g: g.update(code='UNRESOLVED'), lambda g: g.update(nodeId='17:2'),
+                     lambda g: g['location']['path'].reverse(), lambda g: g['location']['path'].insert(0, frame),
+                     lambda g: g['location']['planningFrame']['bounds'].update(width=True),
+                     lambda g: g['location']['planningFrame']['bounds'].update(y=float('nan')),
+                     lambda g: g['location']['body'].update(url='https://example.com')]
+        for mutate in mutations:
+            changed = deepcopy(self.record)
+            mutate(changed['analysis']['logicalScope']['gaps'][0])
+            with self.subTest(mutate=mutate), self.assertRaises(ValueError):
+                validate_logical_scope(changed['analysis'], changed['input']['screenInput'])
+
     def test_every_member_must_be_reviewed_once_and_base_is_immutable(self):
         mutations = [lambda r: r['decisions'].pop(),
                      lambda r: r['decisions'][0].update(included=False),

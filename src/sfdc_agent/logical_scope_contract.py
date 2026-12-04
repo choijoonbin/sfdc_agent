@@ -41,6 +41,32 @@ def _evidence(value):
         and _text(item.get('kind'), 100) and _node_id(item.get('nodeId')) for item in value)
 
 
+def _location_bounds(value):
+    fields = ('x', 'y', 'width', 'height')
+    return (_keys(value, fields)
+            and all(type(value.get(field)) in (int, float) and abs(value[field]) <= 100_000_000 for field in fields)
+            and value['width'] > 0 and value['height'] > 0)
+
+
+def _location_item(value, *, with_bounds=False):
+    return (_keys(value, ('nodeId', 'name', 'bounds') if with_bounds else ('nodeId', 'name'))
+            and _node_id(value.get('nodeId')) and isinstance(value.get('name'), str) and len(value['name']) <= 600
+            and ('bounds' not in value or _location_bounds(value['bounds'])))
+
+
+def _source_location(value, body_node_id):
+    if (not _keys(value, ('schemaVersion', 'planningFrame', 'body', 'path'))
+            or type(value.get('schemaVersion')) is not int or value['schemaVersion'] != 1
+            or not _location_item(value.get('planningFrame'), with_bounds=True)
+            or not _location_item(value.get('body'), with_bounds=True)):
+        return False
+    frame, body, path = value['planningFrame'], value['body'], value.get('path')
+    return (body['nodeId'] == body_node_id and frame['nodeId'] != body_node_id
+            and isinstance(path, list) and 2 <= len(path) <= 12 and all(_location_item(item) for item in path)
+            and len({item['nodeId'] for item in path}) == len(path)
+            and all(path[0][field] == frame[field] and path[-1][field] == body[field] for field in ('nodeId', 'name')))
+
+
 def _bounded(value, depth=0):
     if depth > 12:
         raise _invalid()
@@ -119,9 +145,11 @@ def validate_logical_scope(analysis, captured):
             raise _invalid()
         edge_ids.add(edge['id'])
     for gap in scope['gaps']:
-        if (not _keys(gap, ('code','nodeId','message')) or not _text(gap.get('code'), 100)
+        if (not _keys(gap, ('code','nodeId','message','location')) or not _text(gap.get('code'), 100)
                 or 'nodeId' in gap and not _node_id(gap['nodeId'])
-                or 'message' in gap and (not isinstance(gap['message'], str) or len(gap['message']) > 1200)):
+                or 'message' in gap and (not isinstance(gap['message'], str) or len(gap['message']) > 1200)
+                or 'location' in gap and (gap['code'] != 'SCREEN_SCOPE_PARENT_CONTEXT_REVIEW'
+                    or not _source_location(gap['location'], gap.get('nodeId')))):
             raise _invalid()
     source = analysis.get('source', {})
     if ('nodeId' in source and source['nodeId'] != base['renderNodeId']
