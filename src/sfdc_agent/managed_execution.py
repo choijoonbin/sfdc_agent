@@ -18,6 +18,7 @@ from .managed_prompts import execution_prompts, runner_token
 from .managed_execution_progress import execution_mode, execution_progress
 from .managed_figma_connections import FigmaConnectionProof, arguments as figma_arguments
 from .managed_figma_scope import remote_figma_environment, require_figma_scope
+from .analysis_source_blob import story_geometry_blobs
 from .config import engine_root
 from .managed_analysis_output import output_directory, verify as verify_analysis_output
 from .kiro_readiness import AUTH_ERROR_CODES
@@ -189,8 +190,10 @@ async def _execute(payload: ExecutionRequest) -> ExecutionResult:
                         environment.update(await storage_io(storage.prepare, scratch, archive=None if saved_source else payload.archive,
                             release_id=payload.designReleaseId, manifest_sha=payload.designManifestSha256,
                             deadline=payload.deadlineEpochSeconds))
-                        blob = payload._screen_contract.get('sourceBlob') if saved_source else None
-                        if blob:
+                        blobs = payload._story_geometry_blobs
+                        if saved_source and 'sourceBlob' in payload._screen_contract:
+                            blobs = (payload._screen_contract['sourceBlob'],)
+                        for blob in blobs:
                             try:
                                 await storage_io(storage.materialize_screen_source, private_sources, blob, payload.deadlineEpochSeconds)
                             except TimeoutError:
@@ -215,6 +218,7 @@ async def _execute(payload: ExecutionRequest) -> ExecutionResult:
                         analysis_runtime_root = engine_root().resolve(strict=True)
                         try:
                             verify_analysis_output(directory, payload, result, analysis_runtime_root)
+                            blobs = story_geometry_blobs(payload, result.checkpoint)
                         except ValueError:
                             # Export/checkpoint validation is the same bounded
                             # output contract as stdout parsing. Storage publish
@@ -225,14 +229,15 @@ async def _execute(payload: ExecutionRequest) -> ExecutionResult:
                             context.phase('saving')
                             if payload.kind == 'SCREEN':
                                 contract = validate_screen_checkpoint(payload, result.checkpoint)
-                                if (blob := (contract or {}).get('sourceBlob')):
-                                    try:
-                                        await storage_io(storage.publish_screen_source, private_sources, blob, payload.deadlineEpochSeconds)
-                                    except TimeoutError:
-                                        raise
-                                    except (OSError, ValueError):
-                                        raise WorkerExecutionFailure({"schemaVersion": 1, "code": "SOURCE_ACQUISITION_PERSIST_FAILED",
-                                                                      "stage": "source-preparation"}) from None
+                                blobs = (contract['sourceBlob'],) if contract and 'sourceBlob' in contract else ()
+                            for blob in blobs:
+                                try:
+                                    await storage_io(storage.publish_screen_source, private_sources, blob, payload.deadlineEpochSeconds)
+                                except TimeoutError:
+                                    raise
+                                except (OSError, ValueError):
+                                    raise WorkerExecutionFailure({"schemaVersion": 1, "code": "SOURCE_ACQUISITION_PERSIST_FAILED",
+                                                                  "stage": "source-preparation"}) from None
                             await storage_io(storage.publish_output, directory,
                                 f'analysis/{payload.jobId}/{payload.attempt}', 'manifest.json',
                                 result.analysisView.manifestSha256, analysis=True, deadline=payload.deadlineEpochSeconds)
