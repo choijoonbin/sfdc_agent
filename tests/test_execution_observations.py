@@ -114,6 +114,49 @@ class ExecutionObservationTests(unittest.TestCase):
         self.assertEqual(snapshot['events'][-1]['sequence'], 240)
         self.assertEqual(len(snapshot['events']), 64)
 
+    def test_parallel_model_calls_close_their_own_wait_and_receive_steps_without_overwriting_latest_preview(self):
+        calls = [self.view.start_model('story.analysis', public_response=True) for _ in range(3)]
+        selected = calls[-1]
+        for index in [1, 2, 0]:
+            self.clock += 100
+            self.view.model_output(calls[index], 10 + index)
+            self.view.model_response(calls[index], 'answer-' + str(index), False)
+        self.assertEqual(self.view.snapshot()['model']['instance'], selected)
+        self.assertEqual(self.view.snapshot()['model']['responseText'], 'answer-2')
+        for index in [2, 0, 1]:
+            self.clock += 100
+            self.view.finish_model(calls[index])
+            self.view.finish_model(calls[index])
+            self.view.model_output(calls[index], 999)
+        for instance, (_, operation, state) in self.view.steps.items():
+            self.assertEqual(operation, 'story.analysis')
+            self.assertEqual(state, 'completed', instance)
+        self.assertEqual(len(self.view.steps), 6)
+        self.assertEqual(len(self.events), 12)
+        self.assertEqual(self.view.snapshot()['model']['characters'], 12)
+        self.assertEqual(self.view._model_calls, {})
+
+    def test_parallel_failure_and_late_output_cannot_finish_or_mutate_a_sibling_call(self):
+        first = self.view.start_model('story.analysis')
+        second = self.view.start_model('story.analysis')
+        self.clock += 100
+        self.view.model_output(first, 4)
+        self.view.model_output(second, 7)
+        self.view.finish_model(first, failed=True)
+        self.assertEqual(self.view.snapshot()['model']['characters'], 7)
+        self.assertIsNone(self.view.snapshot()['model']['completedAt'])
+        receiving = [event['instance'] for event in self.events if event['step'] == 'receive-ai' and event['state'] == 'started']
+        self.assertEqual(self.view.steps[receiving[0]][2], 'failed')
+        self.assertEqual(self.view.steps[receiving[1]][2], 'started')
+        self.view.model_output(first, 1000)
+        self.view.finish_model(second)
+        self.assertEqual(self.view.steps[receiving[1]][2], 'completed')
+        self.assertEqual(self.view.snapshot()['model']['characters'], 7)
+        waiting = self.view.start_model('story.analysis')
+        self.view.finish_model(waiting, failed=True)
+        self.assertEqual(self.view.steps[waiting][2], 'failed')
+        self.assertEqual(self.view._model_calls, {})
+
 
 class PublicOutputObservationTests(unittest.TestCase):
     def test_incremental_actual_public_text_only_is_counted_without_body_retention(self):
@@ -224,6 +267,39 @@ class ActualHeadlessObservationTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNotNone(context.snapshot()['telemetry']['model']['completedAt'])
         finally:
             await session.close()
+
+    async def test_three_real_concurrent_cli_processes_keep_all_call_lifecycles_paired(self):
+        self.fake_cli('''\
+            import json, sys, time
+            if sys.argv[1] == 'whoami':
+                print('Authenticated with API key')
+            else:
+                prompt = sys.stdin.read()
+                value = json.dumps({"received": prompt})
+                time.sleep(0.08)
+                print(json.dumps({"type":"sessionUpdate", "data":{"sessionId":"fixture", "update":{
+                    "sessionUpdate":"agent_message_chunk", "content":{"type":"text", "text":value}}}}), flush=True)
+                time.sleep(0.12)
+                print(json.dumps({"type":"runFinished", "data":{"sessionId":"fixture", "status":"success", "finalTextTruncated":False,
+                    "finalText":value, "stopReason":"end_turn"}}), flush=True)
+            ''')
+        context = ExecutionContext('fixture', 1, None, 'story', 'headless', None, False, monotonic() + 10)
+        sessions = [HeadlessKiroSession(TEST_KEY) for _ in range(3)]
+        for session in sessions:
+            session.managed_execution_context = context
+        try:
+            answers = await asyncio.gather(*(session.call('prompt', {'text': 'workflow-' + str(index), 'png': None,
+                'progressOperation': 'story.analysis'}, timeout=5) for index, session in enumerate(sessions)))
+            self.assertEqual([json.loads(answer['text']) for answer in answers], [{'received': 'workflow-' + str(index)} for index in range(3)])
+            events = context.snapshot()['events']
+            for step in ['authenticate-ai', 'await-ai', 'receive-ai', 'validate-ai']:
+                starts = {event['instance'] for event in events if event.get('step') == step and event.get('state') == 'started'}
+                ends = {event['instance'] for event in events if event.get('step') == step and event.get('state') == 'completed'}
+                self.assertEqual(len(starts), 3, step)
+                self.assertEqual(starts, ends, step)
+            self.assertEqual(context.observations._model_calls, {})
+        finally:
+            await asyncio.gather(*(session.close() for session in sessions))
 
 
 class McpSourceObservationTests(unittest.IsolatedAsyncioTestCase):
