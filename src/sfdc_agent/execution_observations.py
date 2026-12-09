@@ -32,7 +32,10 @@ class ExecutionObservations:
         self.serial = 0
         self.steps = {}
         self.model = None
-        self.model_finished = False
+        # Story workflows share one execution observer but can call the model in
+        # parallel. Lifecycle facts belong to each call; the optional public
+        # preview remains the newest call, as required by the snapshot contract.
+        self._model_calls = {}
 
     def observe(self, step, state, instance, operation=None):
         """Idempotent start/end facts; arbitrary strings and unknown ends fail closed."""
@@ -102,27 +105,28 @@ class ExecutionObservations:
                       "startedAt": started, "firstOutputAt": None, "lastOutputAt": None, "completedAt": None}
         if public_response is True:
             self.model.update(responseText='', responseTruncated=False)
-        self.model_finished = False
+        self._model_calls[instance] = {"model": self.model, "receiving": None}
         return instance
 
     def model_output(self, instance, characters):
         """Counts never contain text; the owning turn's optional redacted preview is separate."""
-        if (not self.alive() or not self.model or self.model["instance"] != instance
-                or self.model_finished or type(characters) is not int
-                or not self.model["characters"] < characters <= MAX_CHARACTERS):
+        call = self._model_calls.get(instance)
+        if (not self.alive() or not call or type(characters) is not int
+                or not call["model"]["characters"] < characters <= MAX_CHARACTERS):
             return
-        now = max(self.clock(), self.model['lastOutputAt'] or self.model['startedAt'])
-        if self.model["firstOutputAt"] is None:
-            self.model["firstOutputAt"] = now
+        model = call["model"]
+        now = max(self.clock(), model['lastOutputAt'] or model['startedAt'])
+        if model["firstOutputAt"] is None:
+            model["firstOutputAt"] = now
             self.safe_finish(instance)
-            self._receiving = self.safe_begin("receive-ai", self.model["operation"])
-        self.model["characters"] = characters
-        self.model["lastOutputAt"] = now
+            call["receiving"] = self.safe_begin("receive-ai", model["operation"])
+        model["characters"] = characters
+        model["lastOutputAt"] = now
 
     def model_response(self, instance, text, truncated):
         """Replace this turn's already-redacted bounded preview, never append deltas."""
         if (not self.alive() or not self.model or self.model['instance'] != instance
-                or self.model_finished or self.model['firstOutputAt'] is None
+                or instance not in self._model_calls or self.model['firstOutputAt'] is None
                 or not isinstance(text, str) or len(text) > MAX_RESPONSE_TEXT or type(truncated) is not bool
                 or any((ord(char) < 32 and char not in '\n\t') or 127 <= ord(char) <= 159
                        or 0xD800 <= ord(char) <= 0xDFFF for char in text)):
@@ -136,16 +140,16 @@ class ExecutionObservations:
         self.model['lastOutputAt'] = max(self.clock(), self.model['lastOutputAt'] + 1)
 
     def finish_model(self, instance, *, failed=False):
-        if not self.alive() or not self.model or self.model["instance"] != instance:
+        if not self.alive():
             return
-        if self.model_finished:
+        call = self._model_calls.pop(instance, None)
+        if call is None:
             return
-        self.model_finished = True
+        model = call["model"]
         if not failed:
-            self.model["completedAt"] = max(self.clock(), self.model['lastOutputAt'] or self.model['startedAt'])
+            model["completedAt"] = max(self.clock(), model['lastOutputAt'] or model['startedAt'])
         self.safe_finish(instance, failed=failed)
-        self.safe_finish(getattr(self, "_receiving", None), failed=failed)
-        self._receiving = None
+        self.safe_finish(call["receiving"], failed=failed)
 
     def safe_finish_model(self, instance, failed=False):
         try:

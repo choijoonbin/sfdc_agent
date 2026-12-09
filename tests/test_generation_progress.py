@@ -108,6 +108,7 @@ class GenerationProgressTests(unittest.IsolatedAsyncioTestCase):
                             self.assertEqual(status, 200)
                             events = progress['events']
                             self.assertEqual(phases(events), ['preparing-ai', 'generating', 'validating'])
+                            self.assertTrue(all(event['type'] in {'phase', 'step'} for event in events))
                             self.assertEqual([event['state'] for event in events if event.get('step') == 'prepare-ai'],
                                              ['started', 'completed'])
 
@@ -128,6 +129,7 @@ class GenerationProgressTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(len(session.calls), 3)
                     self.assertEqual(phases(events), ['preparing-ai', 'generating', 'validating'] * 3)
                     self.assertEqual([event['sequence'] for event in events], list(range(1, len(events) + 1)))
+                    self.assertTrue(all(event['type'] in {'phase', 'step'} for event in events))
                     self.assertEqual([event['state'] for event in events if event.get('step') == 'repair-source'],
                                      ['started', 'completed'] * 2)
                     self.assertTrue(all('sfdcAnalysisStream' not in params['text'] for _, params in session.calls))
