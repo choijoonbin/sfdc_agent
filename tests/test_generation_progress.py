@@ -21,6 +21,10 @@ StubSession = gateway_fixtures.StubSession
 SERVICE, KEY = progress_fixtures.SERVICE, progress_fixtures.KEY
 
 
+def phases(events):
+    return [event['phase'] for event in events if event['type'] == 'phase']
+
+
 def fields_for(operation):
     if operation == 'story.generate':
         return {'input': json.dumps({'specDigest': 'e' * 64, 'bundleName': 'nextBssSyntheticStory'})}
@@ -88,20 +92,24 @@ class GenerationProgressTests(unittest.IsolatedAsyncioTestCase):
                                         extra_headers=self.headers(purpose))
                             self.assertEqual(baseline_status, 200)
                             self.assertEqual(reply, baseline)
-                            self.assertEqual(session.calls[0], session.calls[1])
+                            managed_method, managed_params = session.calls[0]
+                            self.assertEqual(managed_params['progressOperation'], operation)
+                            self.assertEqual((managed_method, {key: item for key, item in managed_params.items()
+                                                               if key != 'progressOperation'}), session.calls[1])
                             self.assertNotIn('sfdcAnalysisStream', session.calls[0][1]['text'])
                             self.assertNotIn('analysisMessageProtocolVersion', reply['providerReceipt'])
                             self.assertEqual(reply['text'], expected_result['text'])
-                            self.assertEqual([event['phase'] for event in observed[0]['events']], ['preparing-ai', 'generating'])
+                            self.assertEqual(phases(observed[0]['events']), ['preparing-ai', 'generating'])
                             self.assertEqual(observed[0]['phase'], 'generating')
                             progress_path = f'/internal/v1/executions/{payload.jobId}/attempts/1/progress'
                             status, progress = await self.request('POST', progress_path, {
                                 'executionScope': payload.executionScope.model_dump(mode='json', exclude_none=True)},
                                 extra_headers=SERVICE)
                             self.assertEqual(status, 200)
-                            self.assertEqual([event['phase'] for event in progress['events']],
-                                             ['preparing-ai', 'generating', 'validating'])
-                            self.assertTrue(all(event['type'] == 'phase' for event in progress['events']))
+                            events = progress['events']
+                            self.assertEqual(phases(events), ['preparing-ai', 'generating', 'validating'])
+                            self.assertEqual([event['state'] for event in events if event.get('step') == 'prepare-ai'],
+                                             ['started', 'completed'])
 
     async def test_same_generation_attempt_reports_two_real_repair_rounds_in_order(self):
         session = StubSession('screen')
@@ -118,10 +126,10 @@ class GenerationProgressTests(unittest.IsolatedAsyncioTestCase):
                         self.assertEqual(context.snapshot()['phase'], 'validating')
                     events = context.snapshot()['events']
                     self.assertEqual(len(session.calls), 3)
-                    self.assertEqual([event['phase'] for event in events],
-                                     ['preparing-ai', 'generating', 'validating'] * 3)
-                    self.assertEqual([event['sequence'] for event in events], list(range(1, 10)))
-                    self.assertTrue(all(event['type'] == 'phase' for event in events))
+                    self.assertEqual(phases(events), ['preparing-ai', 'generating', 'validating'] * 3)
+                    self.assertEqual([event['sequence'] for event in events], list(range(1, len(events) + 1)))
+                    self.assertEqual([event['state'] for event in events if event.get('step') == 'repair-source'],
+                                     ['started', 'completed'] * 2)
                     self.assertTrue(all('sfdcAnalysisStream' not in params['text'] for _, params in session.calls))
                     self.assertIsNone(session.analysis_message)
 
@@ -139,7 +147,7 @@ class GenerationProgressTests(unittest.IsolatedAsyncioTestCase):
                                 status, _ = await self.request('POST', path,
                                     {'operation': operation, 'fields': fields_for(operation)}, extra_headers=self.headers(purpose))
                             self.assertEqual(status, 502)
-                            self.assertEqual([event['phase'] for event in context.snapshot()['events']], ['preparing-ai', 'generating'])
+                            self.assertEqual(phases(context.snapshot()['events']), ['preparing-ai', 'generating'])
 
     async def test_cancelled_provider_wait_does_not_publish_validation_or_saving(self):
         for operation in OPERATIONS:
@@ -170,7 +178,7 @@ class GenerationProgressTests(unittest.IsolatedAsyncioTestCase):
                                             await task
                                     else:
                                         await task
-                            self.assertEqual([event['phase'] for event in context.snapshot()['events']], ['preparing-ai', 'generating'])
+                            self.assertEqual(phases(context.snapshot()['events']), ['preparing-ai', 'generating'])
 
     async def test_rejected_generation_input_never_reaches_model_or_validation(self):
         for operation in OPERATIONS:
@@ -186,4 +194,7 @@ class GenerationProgressTests(unittest.IsolatedAsyncioTestCase):
                                 extra_headers=self.headers(purpose))
                             self.assertEqual(status, 502)
                             self.assertEqual(session.calls, [])
-                            self.assertEqual([event['phase'] for event in context.snapshot()['events']], ['preparing-ai'])
+                            events = context.snapshot()['events']
+                            self.assertEqual(phases(events), ['preparing-ai'])
+                            self.assertEqual([event['state'] for event in events if event.get('step') == 'prepare-ai'],
+                                             ['started', 'failed'])
