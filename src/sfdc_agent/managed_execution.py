@@ -18,6 +18,7 @@ from .managed_prompts import execution_prompts, runner_token
 from .managed_execution_progress import execution_mode, execution_progress
 from .managed_figma_connections import FigmaConnectionProof, arguments as figma_arguments
 from .managed_figma_scope import remote_figma_environment, require_figma_scope
+from .analysis_source_blob import story_geometry_blobs
 from .config import engine_root
 from .managed_analysis_output import output_directory, verify as verify_analysis_output
 from .kiro_readiness import AUTH_ERROR_CODES
@@ -56,10 +57,10 @@ async def _parse_request(request: Request, model=ExecutionRequest):
     return await _parse_managed_request(request, model, max_bytes=_REQUEST_BYTES)
 
 
-def _execution_budget(payload: ExecutionRequest, physical: int) -> float:
+def _execution_budget(payload: ExecutionRequest, physical: int, *, started_at=None) -> float:
     if payload.timeoutSeconds > physical:
         raise HTTPException(409, "LIMIT_MISMATCH")
-    remaining = payload.deadlineEpochSeconds - time()
+    remaining = payload.deadlineEpochSeconds - (time() if started_at is None else started_at)
     if remaining <= 0:
         raise HTTPException(410, "EXECUTION_DEADLINE_EXPIRED")
     if remaining > payload.timeoutSeconds + 30:
@@ -171,7 +172,8 @@ def _requires_remote_figma(payload: ExecutionRequest) -> bool:
 async def _execute(payload: ExecutionRequest) -> ExecutionResult:
     provider_environment = remote_figma_environment(payload.executionScope, **figma_arguments(payload, "EXECUTION")) if _requires_remote_figma(payload) else {}
     binary, runner, physical = _runner_configuration()
-    timeout = _execution_budget(payload, physical)
+    started_at = time()
+    timeout = _execution_budget(payload, physical, started_at=started_at)
     directory = None
     keep = False
     context = None
@@ -191,8 +193,10 @@ async def _execute(payload: ExecutionRequest) -> ExecutionResult:
                             environment.update(await storage_io(storage.prepare, scratch, archive=None if saved_source else payload.archive,
                                 release_id=payload.designReleaseId, manifest_sha=payload.designManifestSha256,
                                 deadline=payload.deadlineEpochSeconds))
-                        blob = payload._screen_contract.get('sourceBlob') if saved_source else None
-                        if blob:
+                        saved_blobs = payload._story_geometry_blobs
+                        if saved_source and 'sourceBlob' in payload._screen_contract:
+                            saved_blobs = (payload._screen_contract['sourceBlob'],)
+                        for blob in saved_blobs:
                             try:
                                 with observation_span(context, 'restore-analysis'):
                                     await storage_io(storage.materialize_screen_source, private_sources, blob, payload.deadlineEpochSeconds)
@@ -211,6 +215,8 @@ async def _execute(payload: ExecutionRequest) -> ExecutionResult:
                         else:
                             directory = output_directory(payload)
                         environment['SFDC_ANALYSIS_OUTPUT'] = str(directory)
+                        if payload.kind == 'STORY':
+                            environment['SFDC_STORY_ANALYSIS_DEADLINE_MS'] = str(int((started_at + timeout) * 1000))
                     output = await _run_process(binary, runner, scratch, timeout, encoded, environment)
                     context.phase('validating')
                     with observation_span(context, 'validate-output'):
@@ -220,6 +226,7 @@ async def _execute(payload: ExecutionRequest) -> ExecutionResult:
                         try:
                             with observation_span(context, 'validate-output'):
                                 verify_analysis_output(directory, payload, result, analysis_runtime_root)
+                                analysis_blobs = story_geometry_blobs(payload, result.checkpoint)
                         except ValueError:
                             # Export/checkpoint validation is the same bounded
                             # output contract as stdout parsing. Storage publish
@@ -230,15 +237,16 @@ async def _execute(payload: ExecutionRequest) -> ExecutionResult:
                             context.phase('saving')
                             if payload.kind == 'SCREEN':
                                 contract = validate_screen_checkpoint(payload, result.checkpoint)
-                                if (blob := (contract or {}).get('sourceBlob')):
-                                    try:
-                                        with observation_span(context, 'save-output'):
-                                            await storage_io(storage.publish_screen_source, private_sources, blob, payload.deadlineEpochSeconds)
-                                    except TimeoutError:
-                                        raise
-                                    except (OSError, ValueError):
-                                        raise WorkerExecutionFailure({"schemaVersion": 1, "code": "SOURCE_ACQUISITION_PERSIST_FAILED",
-                                                                      "stage": "source-preparation"}) from None
+                                analysis_blobs = (contract['sourceBlob'],) if contract and 'sourceBlob' in contract else ()
+                            for blob in analysis_blobs:
+                                try:
+                                    with observation_span(context, 'save-output'):
+                                        await storage_io(storage.publish_screen_source, private_sources, blob, payload.deadlineEpochSeconds)
+                                except TimeoutError:
+                                    raise
+                                except (OSError, ValueError):
+                                    raise WorkerExecutionFailure({"schemaVersion": 1, "code": "SOURCE_ACQUISITION_PERSIST_FAILED",
+                                                                  "stage": "source-preparation"}) from None
                             with observation_span(context, 'save-output'):
                                 await storage_io(storage.publish_output, directory,
                                     f'analysis/{payload.jobId}/{payload.attempt}', 'manifest.json',

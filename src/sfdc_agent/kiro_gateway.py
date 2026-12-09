@@ -116,7 +116,8 @@ class Prompt(BaseModel):
                                          analysis_metadata=self._analysis_metadata)
             else:
                 from .story_tasks import build_story_task
-                text = build_story_task(self.operation, self.fields, templates=templates)
+                text = build_story_task(self.operation, self.fields, templates=templates,
+                                        story_metadata=self._analysis_metadata)
         else:
             raise ValueError("Send a prompt or structured task fields.")
         if not text or len(text.encode()) > 8 * 1024 * 1024:

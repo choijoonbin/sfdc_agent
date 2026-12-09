@@ -42,11 +42,12 @@ import { join } from 'node:path';
 const request = JSON.parse(readFileSync(0, 'utf8'));
 const hash = bytes => createHash('sha256').update(bytes).digest('hex');
 const analysis = { id:randomUUID(), source:{fileKey:'FrameDocument',nodeId:'1:2'}, dimensions:{width:1,height:1},mappings:[],issues:[] };
-const raw = Buffer.from(JSON.stringify({analysis,input:{request}}));
+const raw = Buffer.from(JSON.stringify(request.kind === 'STORY' ? analysis : {analysis,input:{request}}));
 const checkpoint = { id:analysis.id,digest:hash(raw),bytes:raw.toString('base64'),
   request,cwd:process.cwd(),scratch:process.env.SFDC_EXECUTION_SCRATCH,
   receivedServiceToken:Boolean(process.env.SFDC_AGENT_EXECUTION_TOKEN), receivedUnrelatedSecret:Boolean(process.env.UNRELATED_PRIVATE_VALUE),
-  receivedFigmaToken:Boolean(process.env.FIGMA_ACCESS_TOKEN),receivedPlanToken:Boolean(process.env.FIGMA_PLAN_ACCESS_TOKEN),archiveIndex:process.env.SFDC_MANAGED_ARCHIVE_INDEX };
+  receivedFigmaToken:Boolean(process.env.FIGMA_ACCESS_TOKEN),receivedPlanToken:Boolean(process.env.FIGMA_PLAN_ACCESS_TOKEN),archiveIndex:process.env.SFDC_MANAGED_ARCHIVE_INDEX,
+  storyAnalysisDeadline: process.env.SFDC_STORY_ANALYSIS_DEADLINE_MS ?? null };
 const view = Buffer.from(JSON.stringify(analysis));
 writeFileSync(join(process.env.SFDC_ANALYSIS_OUTPUT,'public-view.json'),view);
 const manifest = Buffer.from(JSON.stringify({protocolVersion:1,serializerVersion:1,jobId:request.jobId,attempt:request.attempt,
@@ -504,6 +505,31 @@ class ManagedExecutionTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(status, 422)
         worker.assert_not_called()
         self.assertFalse((Path(self.directory) / 'ingress/analysis').exists())
+
+    async def test_only_story_analysis_gets_trusted_effective_deadline_in_worker_environment(self):
+        started = int(time()) + .125
+        ambient = {"SFDC_STORY_ANALYSIS_DEADLINE_MS": "0"}
+        story = {**EXECUTION, 'kind': 'STORY', 'deadlineEpochSeconds': int(started) + 39}
+        with patch(f'{RUNNER_MODULE}.time', return_value=started), patch.dict(os.environ, ambient):
+            for declared, expected in ((story['deadlineEpochSeconds'], int((started + 10) * 1000)),
+                                       (int(started) + 5, (int(started) + 5) * 1000)):
+                status, reply, _ = await self.request({**story, 'deadlineEpochSeconds': declared})
+                self.assertEqual(status, 200)
+                self.assertEqual(reply['checkpoint']['storyAnalysisDeadline'], str(expected))
+                self.assertEqual(reply['checkpoint']['request']['deadlineEpochSeconds'], declared)
+                self.assertNotIn('SFDC_STORY_ANALYSIS_DEADLINE_MS', reply['checkpoint']['request'])
+            status, reply, _ = await self.request(EXECUTION)
+            self.assertEqual(status, 200)
+            self.assertIsNone(reply['checkpoint']['storyAnalysisDeadline'])
+            self.write_runner(GENERATION_SCRIPT.replace('workflow: request.workflowId',
+                              'workflow: request.workflowId, storyAnalysisDeadline: process.env.SFDC_STORY_ANALYSIS_DEADLINE_MS ?? null'))
+            status, reply, _ = await self.request({**GENERATION, 'kind': 'STORY'})
+            self.assertEqual(status, 200)
+            self.assertIsNone(reply['summary']['storyAnalysisDeadline'])
+            with patch(f'{RUNNER_MODULE}._run_process') as worker:
+                status, _, _ = await self.request({**story, 'SFDC_STORY_ANALYSIS_DEADLINE_MS': '1'})
+                self.assertEqual(status, 422)
+                worker.assert_not_called()
 
     async def test_cancel_before_start_is_scope_pinned_and_attempt_numbers_are_int32(self):
         payload = {**EXECUTION, 'jobId': str(uuid4()), 'attempt': 101, 'deadlineEpochSeconds': int(time()) + 11}

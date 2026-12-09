@@ -7,6 +7,7 @@ from uuid import UUID
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, PrivateAttr, model_serializer, model_validator
 
 from .component_library import ComponentLibrary
+from .analysis_source_blob import story_geometry_blobs
 from .managed_execution_progress import MAX_ATTEMPT, ExecutionScope
 from .managed_prompts import PromptBundle
 from .prompt_release_id import PromptReleaseId
@@ -81,6 +82,7 @@ class ExecutionRequest(BaseModel):
     tableStateBindings: SourceTableStateBindings | None = None
     scopeReview: JsonObject | None = None
     _screen_contract: dict | None = PrivateAttr(default=None)
+    _story_geometry_blobs: tuple[dict, ...] = PrivateAttr(default=())
 
     @model_serializer(mode="wrap")
     def omit_absent_table_recipe(self, handler):
@@ -138,6 +140,7 @@ class ExecutionRequest(BaseModel):
             if len(encode_json(self.analysis)) > CHECKPOINT_BYTES:
                 raise ValueError("Analysis checkpoint is too large.")
             self._screen_contract = validate_screen_checkpoint(self,self.analysis)
+            self._story_geometry_blobs = story_geometry_blobs(self, self.analysis)
             if self.scopeReview is not None and self._screen_contract is None:
                 raise ValueError('SCREEN_SCOPE_REVIEW_INVALID')
             if self._screen_contract is not None:

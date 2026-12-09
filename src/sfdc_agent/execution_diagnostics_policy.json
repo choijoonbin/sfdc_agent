@@ -47,6 +47,7 @@
     "LOGICAL_SURFACE_BUNDLE_INVALID": "generation",
     "KIRO_INVALID_LOGICAL_CHILD_EVENT": "generation",
     "MANAGED_EXECUTION_FAILED": "runtime",
+    "MANAGED_EXPERIMENTAL_GENERATION_UNSUPPORTED": "generation",
     "EXECUTION_PREVIEW_UNAVAILABLE": "output-validation",
     "EXECUTION_OUTPUT_TOO_LARGE": "output-validation",
     "EXECUTION_OUTPUT_INVALID": "output-validation",
