@@ -1,4 +1,4 @@
-"""Bounded, content-free observations of work that actually ran.
+"""Bounded observations of actual work and redacted public assistant output.
 
 This module never owns execution, retries, admission or result validation.
 """
@@ -7,6 +7,7 @@ from contextlib import contextmanager, nullcontext
 import copy
 import re
 from time import time
+from .public_response_text import MAX_RESPONSE_TEXT
 
 STEPS = frozenset({"prepare-source", "prepare-library", "restore-analysis", "analyze-source",
                    "prepare-ai", "authenticate-ai", "await-ai", "receive-ai", "validate-ai",
@@ -103,7 +104,7 @@ class ExecutionObservations:
         return instance
 
     def model_output(self, instance, characters):
-        """Only the owning turn can advance counts. No source/model text is retained."""
+        """Counts never contain text; the owning turn's optional redacted preview is separate."""
         if (not self.alive() or not self.model or self.model["instance"] != instance
                 or self.model_finished or type(characters) is not int
                 or not self.model["characters"] < characters <= MAX_CHARACTERS):
@@ -115,6 +116,22 @@ class ExecutionObservations:
             self._receiving = self.safe_begin("receive-ai", self.model["operation"])
         self.model["characters"] = characters
         self.model["lastOutputAt"] = now
+
+    def model_response(self, instance, text, truncated):
+        """Replace this turn's already-redacted bounded preview, never append deltas."""
+        if (not self.alive() or not self.model or self.model['instance'] != instance
+                or self.model_finished or self.model['firstOutputAt'] is None
+                or not isinstance(text, str) or len(text) > MAX_RESPONSE_TEXT or type(truncated) is not bool
+                or any((ord(char) < 32 and char not in '\n\t') or 127 <= ord(char) <= 159
+                       or 0xD800 <= ord(char) <= 0xDFFF for char in text)):
+            return
+        if self.model.get('responseText') == text and self.model.get('responseTruncated') == truncated:
+            return
+        self.model['responseText'] = text
+        self.model['responseTruncated'] = truncated
+        # EOF can release a safe pending suffix without increasing characters.
+        # Keep that publication newer than an earlier equal-count snapshot.
+        self.model['lastOutputAt'] = max(self.clock(), self.model['lastOutputAt'] + 1)
 
     def finish_model(self, instance, *, failed=False):
         if not self.alive() or not self.model or self.model["instance"] != instance:

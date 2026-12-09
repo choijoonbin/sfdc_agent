@@ -46,7 +46,11 @@ Headless의 `stream-json`에서 공개 `agent_message_chunk`의 완성된 문자
 
 MCP 메타데이터·디자인 구조·원본 이미지는 호스트가 승인한 실제 도구 요청을 송신한 뒤 `prepare-source` 시작을 남기고, 각각 `screen.metadata/screen.analyze/screen.capture`로 구분합니다. 모델의 완료 주장이나 도구 상태 문자열만으로 완료시키지 않으며 기존 전체 원본 근거 검증과 recipe 검증을 통과한 호출만 완료됩니다. 원래 도구 입력·출력·call ID는 진행 채널에 포함하지 않습니다.
 
-`telemetry.model`은 최신 모델 호출 1개의 instance/operation, 실제 공개 assistant 텍스트의 수신 글자 수, 요청·최초 수신·최근 수신·응답 종료 시각만 보존합니다. 출력이 오기 전에는 글자 수 0, 최초/최근 수신 시각은 null이며 thought/tool/stdout는 제외합니다. 추가 모델 호출이나 생성 프롬프트 수정 없이 기존 CLI 스트림을 관찰합니다. 원문 생성 소스·프롬프트·개인정보를 진행 채널로 내보내지 않고, 기존 분석의 공개 안내만 별도 AI 문장으로 유지합니다. 응답 종료는 결과 검증·저장의 성공을 뜻하지 않습니다. 같은 millisecond의 연속 호출도 시작 시각을 단조 증가시켜 이전 호출의 늦은 알림이 최신 호출을 덮지 않게 합니다.
+`telemetry.model`은 최신 모델 호출 1개의 instance/operation, 실제 공개 assistant 텍스트의 수신 글자 수, 요청·최초 수신·최근 수신·응답 종료 시각을 보존합니다. 출력이 오기 전에는 글자 수 0, 최초/최근 수신 시각은 null이며 thought/tool/stdout는 제외합니다. 추가 모델 호출이나 생성 프롬프트 수정 없이 기존 CLI 스트림을 관찰합니다. 응답 종료는 결과 검증·저장의 성공을 뜻하지 않습니다. 같은 millisecond의 연속 호출도 시작 시각을 단조 증가시켜 이전 호출의 늦은 알림이 최신 호출을 덮지 않게 합니다.
+
+공개 응답 읽기는 선택적인 `responseText`/`responseTruncated` 쌍으로 전달합니다. 공개 `agent_message_chunk`와 terminal `finalText`만 사용하고, 이미 수신한 prefix의 hash가 일치할 때만 terminal의 미수신 suffix를 더해 중복 표시·집계를 막습니다. preview는 최대 32,000 Unicode code points이며 그 이하는 누적 전체, 초과하면 최근 tail과 `responseTruncated=true`를 제공합니다. UI는 이를 delta로 덧붙이지 않고 현재 snapshot 전체로 교체해야 합니다. 자격 증명 접두어·Bearer·secret assignment·private-key block은 청크 경계를 넘는 상태 기반 redaction으로 먼저 가린 뒤 tail을 자릅니다. 최대 96자의 미결정 접두어는 공개를 지연하고 값은 길이에 상관없이 버리므로 이미 잘린 접두어 뒤의 비밀값이 tail로 다시 나타나지 않습니다. LF/TAB은 유지하고 CR을 LF로 정규화하며 그 외 C0/C1·DEL·비정상 surrogate는 제거합니다. 이는 공개 응답의 자격 증명 마스킹이며 모든 개인정보를 자동 판별한다는 뜻은 아닙니다.
+
+preview는 최대 20Hz로 합쳐 보내고 EOF에 남은 안전 본문을 flush합니다. 본문만 바뀌어도 `lastOutputAt`을 증가시켜 동일 수신량의 오래된 snapshot이 최신 본문을 덮지 않게 합니다. 수신 글자 수는 마스킹·절단 전 실제 수신량으로 유지하며 preview 길이와 같지 않습니다. 표시 실패·오래된 호출·종료된 호출의 callback은 실행이나 결과를 다시 처리하지 않습니다. 프롬프트·thought·tool 원문은 진행 채널에 포함하지 않고, 이 읽기용 출력으로 결과 검증·승인·최종 산출물 저장을 대신하지 않습니다.
 
 Main Agent는 `SFDC_AGENT_MANAGED_ONLY=1`로 실행합니다. HTTP 경로는 `/health`, 서비스 Bearer 인증을 사용하는 `/internal/v1/`, 실행별 인증을 사용하는 `/internal/kiro/sessions`입니다. 파일럿 `/runs`, SQLite 프롬프트 `/internal/prompts`, 로컬 디자인 후보 API는 404이며 `/health`는 전역 SQLite 활성 프롬프트를 조회하지 않습니다.
 
