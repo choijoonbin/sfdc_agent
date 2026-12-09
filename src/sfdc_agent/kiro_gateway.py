@@ -283,6 +283,7 @@ async def prompt_session(request: Request, session_id: str):
     generation_progress = context is not None and prompt.operation in {"screen.generate", "screen.repair", "story.generate"}
     if streamed_analysis or generation_progress:
         context.phase('preparing-ai')
+    preparing = context.observations.safe_begin('prepare-ai', prompt.operation) if context else None
     try:
         if execution_mode == "headless":
             if prompt.operation not in _HEADLESS_OPERATIONS[session.purpose]:
@@ -304,7 +305,11 @@ async def prompt_session(request: Request, session_id: str):
                 text = render_input_event_protocol(text, input_event_protocol, prompt.operation)
         build_ms = max(0, round((monotonic() - build_started) * 1000))
     except (ValueError, UnicodeError, TypeError, KeyError):
+        if context:
+            context.observations.safe_finish(preparing, failed=True)
         raise SessionError("KIRO_TASK_INVALID", "Kiro 작업 요청의 원본 데이터 형식이 올바르지 않습니다.") from None
+    if context:
+        context.observations.safe_finish(preparing)
     payload = text.encode()
     if streamed_analysis:
         text = wrap_prompt(text)
@@ -320,15 +325,26 @@ async def prompt_session(request: Request, session_id: str):
     operation = prompt.operation or "prompt"
     logger.info("Kiro %s started (%s, %s)", operation, session_id[:8], execution_mode)
     started = monotonic()
+    repairing = context.observations.safe_begin('repair-source', prompt.operation) \
+        if context and prompt.operation in {'screen.repair', 'screen.plan.repair'} else None
     try:
         result = await get_session(request, session_id).call("prompt", {
-            "text": text, "png": None, **({"image": image} if image is not None else {})})
+            "text": text, "png": None, **({"image": image} if image is not None else {}),
+            **({"progressOperation": prompt.operation} if context else {})})
         if streamed_analysis:
             result = {**result, 'text': unwrap_result(result['text'])}
         if streamed_analysis or generation_progress:
             context.phase('validating')
+        if context:
+            context.observations.safe_finish(repairing)
     except (ValueError, KeyError, TypeError) as error:
+        if context:
+            context.observations.safe_finish(repairing, failed=True)
         raise SessionError('KIRO_HEADLESS_INVALID', 'AI 분석 응답 형식을 확인할 수 없습니다.') from error
+    except BaseException:
+        if context:
+            context.observations.safe_finish(repairing, failed=True)
+        raise
     finally:
         if streamed_analysis:
             session.analysis_message = None

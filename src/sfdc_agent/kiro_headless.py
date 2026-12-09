@@ -238,6 +238,12 @@ async def _read_output(process, limit):
         if len(output) + len(chunk) > limit:
             raise SessionError("KIRO_OUTPUT_TOO_LARGE", "Kiro 출력이 허용된 크기를 초과했습니다.")
         output.extend(chunk)
+    observation = getattr(process, 'sfdc_observation', None)
+    if callable(finish := getattr(observation, 'finish', None)):
+        try:
+            finish()
+        except Exception:
+            pass
     return bytes(output)
 
 
@@ -324,7 +330,8 @@ class HeadlessKiroSession:
             raise SessionError("KIRO_TASK_INVALID", "원본 이미지는 검증된 Screen 작업에서만 지원합니다.")
         if self._turn is not None:
             raise SessionError("KIRO_BUSY", "이미 Kiro 작업이 진행 중입니다.")
-        self._turn = asyncio.create_task(self._run(params["text"], timeout, image=image))
+        self._turn = asyncio.create_task(self._run(params["text"], timeout, image=image,
+                                                  operation=params.get("progressOperation")))
         try:
             return await self._turn
         except asyncio.CancelledError:
@@ -335,7 +342,7 @@ class HeadlessKiroSession:
             self._turn = None
             self._touch()
 
-    async def _run(self, prompt: str, timeout: float, *, image: ImageInput | None = None) -> dict:
+    async def _run(self, prompt: str, timeout: float, *, image: ImageInput | None = None, operation=None) -> dict:
         loop = asyncio.get_running_loop()
         started = loop.time()
         deadline = started + timeout
@@ -352,6 +359,9 @@ class HeadlessKiroSession:
         primary = None
         stage = "identity"
         diagnostics = {"exit_status": None, "stdout_bytes": None, "parsed_events": 0}
+        context = getattr(self, 'managed_execution_context', None)
+        observations = getattr(context, 'observations', None)
+        auth_step = validation_step = model_instance = None
         try:
             home = Path(root)
             try:
@@ -370,6 +380,8 @@ class HeadlessKiroSession:
                         "KIRO_API_KEY": self._key})
             performance['workspacePrepareMs'] = max(0, round((loop.time() - started) * 1000))
             identity_started = loop.time()
+            if observations:
+                auth_step = observations.safe_begin('authenticate-ai', operation)
             status, identity = await _execute(binary, ("whoami", "--format", "plain"), workspace, env,
                                               min(timeout, 15), limit=16 * 1024)
             diagnostics.update(exit_status=status, stdout_bytes=len(identity))
@@ -377,6 +389,9 @@ class HeadlessKiroSession:
             lines = identity.decode("utf-8", errors="replace").splitlines()
             if status or not any(_API_KEY_STATUS.fullmatch(line) for line in lines):
                 raise SessionError("KIRO_KEY_AUTH_REQUIRED", "Kiro가 API 키 인증을 확인하지 못했습니다. 키와 실행 환경을 확인해 주세요.")
+            if observations:
+                observations.safe_finish(auth_step)
+                auth_step = None
             args = ("chat", "--v3", "--agent", IMAGE_AGENT_NAME if image_transport is not None else _AGENT_NAME,
                     "--trust-workspace", "--trust-tools=",
                     "--no-interactive", "--output-format", "stream-json")
@@ -389,6 +404,15 @@ class HeadlessKiroSession:
             if callback := getattr(self, 'analysis_message', None):
                 from .analysis_messages import AnalysisMessageObserver
                 observation = AnalysisMessageObserver(observation, callback)
+            if observations:
+                try:
+                    model_instance = observations.start_model(operation)
+                except Exception:
+                    model_instance = None
+                if model_instance:
+                    from .public_output_observer import PublicOutputObserver
+                    observation = PublicOutputObserver(observation,
+                        lambda count: observations.model_output(model_instance, count))
             diagnostics = {"exit_status": None, "stdout_bytes": None, "parsed_events": 0}
             status, output = await _execute(binary, args, workspace, env, remaining, prompt=transport_prompt, observation=observation)
             performance.update(observation.receipt())
@@ -396,6 +420,9 @@ class HeadlessKiroSession:
             diagnostics.update(exit_status=status, stdout_bytes=len(output))
             if status:
                 raise SessionError("KIRO_HEADLESS_FAILED", "Kiro 헤드리스 작업이 실패했습니다. 키 권한과 호출 한도를 확인해 주세요.")
+            if observations:
+                observations.safe_finish_model(model_instance)
+                validation_step = observations.safe_begin('validate-ai', operation)
             stage = "parse"
             parse_started = loop.time()
             if image_transport is None:
@@ -421,9 +448,16 @@ class HeadlessKiroSession:
             performance['parseMs'] = max(0, round((loop.time() - parse_started) * 1000))
             from .kiro_readiness import record_model_success
             record_model_success(self._key)
+            if observations:
+                observations.safe_finish(validation_step)
+                validation_step = None
             return result
         except BaseException as error:
             primary = error
+            if observations:
+                observations.safe_finish(auth_step, failed=True)
+                observations.safe_finish(validation_step, failed=True)
+                observations.safe_finish_model(model_instance, failed=True)
             if isinstance(error, SessionError):
                 code = error.code if error.code in _FAILURE_CODES else "KIRO_SESSION_FAILED"
                 image_failure = getattr(error, "image_delivery_validation", None)

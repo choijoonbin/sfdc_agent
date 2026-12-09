@@ -22,6 +22,7 @@ from .managed_prompts import current_managed_release
 from .figma_mcp_capabilities import mcp_capability_receipt
 from .mcp_analysis_image import register_mcp_analysis_source
 from .mcp_collection_recipe import CORE_RECIPE_ID, CollectionRecipeId, collection_recipe, require_collection_recipe_evidence
+from .execution_observations import observation_span
 
 router = APIRouter(prefix="/internal/v1/figma-mcp", include_in_schema=False)
 _SAFE_CODES = {"FIGMA_MCP_AUTH_REQUIRED", "FIGMA_MCP_CONFIG_REQUIRED", "FIGMA_MCP_CONNECTION_REVOKED",
@@ -212,6 +213,7 @@ async def collect(request: Request):
             reader = KiroMcpReader(home=home, work=work, server=server, file_key=payload.fileKey,
                                    node_id=payload.nodeId, key=read_key(), templates=release.templates, prompt_release_id=release.id,
                                    connection_scope=scope, recipe_id=payload.recipeId)
+            reader.observations = getattr(context, 'observations', None)
             task = asyncio.create_task(reader.collect(timeout=max(1, min(180, context.expires - monotonic()))))
             try:
                 # Retiring a managed job closes bound sessions and cancels this
@@ -222,9 +224,11 @@ async def collect(request: Request):
                         await asyncio.gather(task, return_exceptions=True)
                 owned = OwnedCollection()
                 context.bind(owned)
-                collected = await task
+                with observation_span(context, 'prepare-source'):
+                    collected = await task
                 _scope(context, payload)
-                saved = store.save(collected)
+                with observation_span(context, 'save-output'):
+                    saved = store.save(collected)
                 register_mcp_analysis_source(context, saved)
                 return saved
             except Exception as error:

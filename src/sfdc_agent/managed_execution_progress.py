@@ -17,6 +17,7 @@ from .managed_prompts import managed_context_alive, require_managed_context
 from .managed_figma_scope import require_figma_scope
 from .managed_figma_connections import arguments as figma_arguments
 from .strict_json import decode_json as _decode_json
+from .execution_observations import ExecutionObservations, STEPS, STATES, INSTANCE
 
 router = APIRouter(prefix='/internal/v1/executions', include_in_schema=False)
 _CONTEXTS = {}
@@ -45,6 +46,13 @@ class Cancellation(BaseModel):
 class ProgressRead(BaseModel):
     model_config = ConfigDict(extra='forbid')
     executionScope: ExecutionScope
+
+
+class StepObservation(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    step: str = Field(min_length=1, max_length=40)
+    state: str = Field(min_length=1, max_length=12)
+    instance: str = Field(min_length=1, max_length=64)
 
 
 def _scope(value):
@@ -117,6 +125,9 @@ class ExecutionContext:
     events: list = field(default_factory=list)
     sequence: int = 0
 
+    def __post_init__(self):
+        self.observations = ExecutionObservations(self.alive, self._append)
+
     def alive(self):
         return not self.closed and self.expires > monotonic() and (not self.token or managed_context_alive(self.token))
 
@@ -144,7 +155,8 @@ class ExecutionContext:
 
     def _append(self, value):
         with _LOCK:
-            if self.sequence >= 256:
+            # The durable owner reserves 255/256 for actual result persistence.
+            if self.sequence >= 240:
                 return
             self.sequence += 1
             self.events.append({'sequence': self.sequence, 'at': int(time() * 1000), **value})
@@ -152,8 +164,9 @@ class ExecutionContext:
 
     def snapshot(self):
         with _LOCK:
-            return {'schemaVersion': 1, 'jobId': self.job_id, 'attempt': self.attempt,
-                    'phase': self.view.get('phase', 'connecting'), 'events': list(self.events)}
+            return {'schemaVersion': 2, 'jobId': self.job_id, 'attempt': self.attempt,
+                    'phase': self.view.get('phase', 'connecting'), 'events': list(self.events),
+                    'telemetry': self.observations.snapshot()}
 
     async def close(self):
         self.closed = True
@@ -267,6 +280,21 @@ def managed_execution_context(request):
     if context and not context.alive():
         raise HTTPException(403, 'The execution attempt ended.')
     return context
+
+
+@router.post('/observations', status_code=204)
+async def observe_step(request: Request):
+    """Child capability can report bounded facts, never control its owning job."""
+    from .managed_http import parse_request
+    context = managed_execution_context(request)
+    if context is None or not context.alive():
+        raise _failure('EXECUTION_PROGRESS_UNAVAILABLE', 403)
+    value = await parse_request(request, StepObservation, max_bytes=512)
+    if (value.step not in STEPS or value.state not in STATES or not INSTANCE.fullmatch(value.instance)
+            or not value.instance.startswith('runner:')):
+        raise _failure('EXECUTION_PROGRESS_INVALID', 422)
+    if not context.observations.observe(value.step, value.state, value.instance):
+        raise _failure('EXECUTION_PROGRESS_INVALID', 422)
 
 
 @router.post('/{job_id}/attempts/{attempt}/progress')

@@ -24,6 +24,7 @@ from .kiro_readiness import AUTH_ERROR_CODES
 from .managed_object_storage import ManagedObjectStorage, storage_io
 from .screen_prompt_context import SCREEN_PROMPT_CONTEXT_CAPABILITY_VERSION
 from .screen_analysis_contract import validate_checkpoint as validate_screen_checkpoint
+from .execution_observations import observation_span
 
 from .strict_json import decode_json as _decode_json, encode_json as _encode_json
 
@@ -186,13 +187,15 @@ async def _execute(payload: ExecutionRequest) -> ExecutionResult:
                         private_sources.mkdir(mode=0o700)
                         environment['SFDC_SCREEN_SOURCE_BLOB_ROOT'] = str(private_sources)
                         saved_source=payload.operation=='GENERATE' and payload.kind=='SCREEN' and payload._screen_contract is not None
-                        environment.update(await storage_io(storage.prepare, scratch, archive=None if saved_source else payload.archive,
-                            release_id=payload.designReleaseId, manifest_sha=payload.designManifestSha256,
-                            deadline=payload.deadlineEpochSeconds))
+                        with observation_span(context, 'prepare-source'):
+                            environment.update(await storage_io(storage.prepare, scratch, archive=None if saved_source else payload.archive,
+                                release_id=payload.designReleaseId, manifest_sha=payload.designManifestSha256,
+                                deadline=payload.deadlineEpochSeconds))
                         blob = payload._screen_contract.get('sourceBlob') if saved_source else None
                         if blob:
                             try:
-                                await storage_io(storage.materialize_screen_source, private_sources, blob, payload.deadlineEpochSeconds)
+                                with observation_span(context, 'restore-analysis'):
+                                    await storage_io(storage.materialize_screen_source, private_sources, blob, payload.deadlineEpochSeconds)
                             except TimeoutError:
                                 raise
                             except (OSError, ValueError):
@@ -210,11 +213,13 @@ async def _execute(payload: ExecutionRequest) -> ExecutionResult:
                         environment['SFDC_ANALYSIS_OUTPUT'] = str(directory)
                     output = await _run_process(binary, runner, scratch, timeout, encoded, environment)
                     context.phase('validating')
-                    result = _parse_result(output, payload.operation)
+                    with observation_span(context, 'validate-output'):
+                        result = _parse_result(output, payload.operation)
                     if directory:
                         analysis_runtime_root = engine_root().resolve(strict=True)
                         try:
-                            verify_analysis_output(directory, payload, result, analysis_runtime_root)
+                            with observation_span(context, 'validate-output'):
+                                verify_analysis_output(directory, payload, result, analysis_runtime_root)
                         except ValueError:
                             # Export/checkpoint validation is the same bounded
                             # output contract as stdout parsing. Storage publish
@@ -227,15 +232,17 @@ async def _execute(payload: ExecutionRequest) -> ExecutionResult:
                                 contract = validate_screen_checkpoint(payload, result.checkpoint)
                                 if (blob := (contract or {}).get('sourceBlob')):
                                     try:
-                                        await storage_io(storage.publish_screen_source, private_sources, blob, payload.deadlineEpochSeconds)
+                                        with observation_span(context, 'save-output'):
+                                            await storage_io(storage.publish_screen_source, private_sources, blob, payload.deadlineEpochSeconds)
                                     except TimeoutError:
                                         raise
                                     except (OSError, ValueError):
                                         raise WorkerExecutionFailure({"schemaVersion": 1, "code": "SOURCE_ACQUISITION_PERSIST_FAILED",
                                                                       "stage": "source-preparation"}) from None
-                            await storage_io(storage.publish_output, directory,
-                                f'analysis/{payload.jobId}/{payload.attempt}', 'manifest.json',
-                                result.analysisView.manifestSha256, analysis=True, deadline=payload.deadlineEpochSeconds)
+                            with observation_span(context, 'save-output'):
+                                await storage_io(storage.publish_output, directory,
+                                    f'analysis/{payload.jobId}/{payload.attempt}', 'manifest.json',
+                                    result.analysisView.manifestSha256, analysis=True, deadline=payload.deadlineEpochSeconds)
                 if time() >= payload.deadlineEpochSeconds:
                     raise TimeoutError
                 if _requires_remote_figma(payload):

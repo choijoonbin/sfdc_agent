@@ -40,7 +40,13 @@ REST·로컬의 `sourceContext`는 원본 확인·PNG 식별·결과 보정용 c
 
 Headless의 `stream-json`에서 공개 `agent_message_chunk`의 완성된 문자열만 증분 수집합니다. thought·tool·임의 stdout은 전달하지 않습니다. 최대 12문장·문장당 360자, 제어문자·자격 증명 패턴을 검사하며 표시 실패·거절된 문장은 업무 결과를 실패시키지 않습니다. `result`를 꺼낸 뒤 기존 Node 분석 JSON·근거 계약으로 검증합니다. 예전 envelope 없는 응답은 기존 파서·보정 경로를 유지합니다. 문장은 관찰일 뿐 성공·검증 완료 판정이 아니며 원문 식별자·개인정보·비밀값·내부 사고과정을 요청하지 않습니다. 규칙 기반 NOVA 분석은 모델을 호출하지 않습니다.
 
-`managed_execution_progress.py`는 실제 준비·모델 실행·검증·저장 경계와 안내를 현재 job/attempt에 붙입니다. Spring만 서비스 Bearer와 동일 `executionScope`의 tenant/workspace/actor로 내부 progress를 읽습니다. context 종료 후 5분 보존(최대 256개 시도), 현재 시도 내 최대 256개 이벤트·snapshot 64개입니다. 새 시도 시작 시 이전 시도 읽기는 거절됩니다. Spring의 임대 fence와 내구 저장·SSE 계약은 [BACK API](../../SFDC_BACK/docs/api.md)를 따릅니다. 연결 종료는 실행 취소가 아니며 UI에서 Agent에 직접 접속하지 않습니다.
+`managed_execution_progress.py`는 실제 준비·모델 실행·검증·저장 경계와 안내를 현재 job/attempt에 붙입니다. Spring만 서비스 Bearer와 동일 `executionScope`의 tenant/workspace/actor로 내부 progress를 읽습니다. context 종료 후 5분 보존(최대 256개 시도), Agent의 현재 시도 내 최대 240개 이벤트·snapshot 64개입니다. 255/256은 실제 최종 결과 저장을 관찰하는 Spring에 예약합니다. 새 시도 시작 시 이전 시도 읽기는 거절됩니다. Spring의 임대 fence와 내구 저장·SSE 계약은 [BACK API](../../SFDC_BACK/docs/api.md)를 따릅니다. 연결 종료는 실행 취소가 아니며 UI에서 Agent에 직접 접속하지 않습니다.
+
+버전 2 snapshot은 기존 phase/ai-message에 `step` 이벤트와 `telemetry.model`을 더합니다. step은 허용된 실제 작업명과 `started/completed/failed/skipped`, 같은 시작·종료의 instance를 가집니다. Node child는 서비스 Bearer 없이 현재 실행의 `X-SFDC-Managed-Prompt` capability로 `POST /internal/v1/executions/observations`에 정확히 `{step,state,instance}`만 보냅니다. 다른 시도·종료된 capability·임의 텍스트·짝이 없는 완료는 거절합니다. 요청당 최대 500ms이며 첫 관측 실패 후 전송을 멈춥니다. 관측 연결 장애는 원본 읽기·생성·모델 호출·검증·취소를 재시도하거나 대신 완료시키지 않습니다.
+
+MCP 메타데이터·디자인 구조·원본 이미지는 호스트가 승인한 실제 도구 요청을 송신한 뒤 `prepare-source` 시작을 남기고, 각각 `screen.metadata/screen.analyze/screen.capture`로 구분합니다. 모델의 완료 주장이나 도구 상태 문자열만으로 완료시키지 않으며 기존 전체 원본 근거 검증과 recipe 검증을 통과한 호출만 완료됩니다. 원래 도구 입력·출력·call ID는 진행 채널에 포함하지 않습니다.
+
+`telemetry.model`은 최신 모델 호출 1개의 instance/operation, 실제 공개 assistant 텍스트의 수신 글자 수, 요청·최초 수신·최근 수신·응답 종료 시각만 보존합니다. 출력이 오기 전에는 글자 수 0, 최초/최근 수신 시각은 null이며 thought/tool/stdout는 제외합니다. 추가 모델 호출이나 생성 프롬프트 수정 없이 기존 CLI 스트림을 관찰합니다. 원문 생성 소스·프롬프트·개인정보를 진행 채널로 내보내지 않고, 기존 분석의 공개 안내만 별도 AI 문장으로 유지합니다. 응답 종료는 결과 검증·저장의 성공을 뜻하지 않습니다. 같은 millisecond의 연속 호출도 시작 시각을 단조 증가시켜 이전 호출의 늦은 알림이 최신 호출을 덮지 않게 합니다.
 
 Main Agent는 `SFDC_AGENT_MANAGED_ONLY=1`로 실행합니다. HTTP 경로는 `/health`, 서비스 Bearer 인증을 사용하는 `/internal/v1/`, 실행별 인증을 사용하는 `/internal/kiro/sessions`입니다. 파일럿 `/runs`, SQLite 프롬프트 `/internal/prompts`, 로컬 디자인 후보 API는 404이며 `/health`는 전역 SQLite 활성 프롬프트를 조회하지 않습니다.
 

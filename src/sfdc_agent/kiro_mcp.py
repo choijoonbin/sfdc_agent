@@ -434,6 +434,40 @@ class KiroMcpReader:
         self._pending_offload = None
         self._metadata_barrier_receipt = {"schemaVersion": 1, "outcome": "NOT_USED", "barrierAttempts": 0,
                                           "deniedPermissionCount": 0}
+        self.observations = None
+        self._source_observations = {}
+
+    def _begin_source_observation(self, call_id):
+        """Only a host-approved, admitted read can become a displayed action."""
+        if self.observations is None or not isinstance(call_id, str) or call_id in self._source_observations:
+            return
+        approval = self.policy.approvals.get(call_id)
+        if not approval:
+            return
+        identity, _ = approval
+        operation = {'get_metadata': 'screen.metadata', 'get_design_context': 'screen.analyze',
+                     'get_screenshot': 'screen.capture'}.get(identity[1])
+        if identity[0] != self.server or operation is None:
+            return
+        try:
+            self._source_observations[call_id] = self.observations.safe_begin('prepare-source', operation)
+        except Exception:
+            pass
+
+    def _finish_source_observations(self, evidence=(), *, failed=False):
+        # Completion waits for the existing complete evidence validator, not a
+        # model's end_turn or a tool's unverified 'completed' status string.
+        try:
+            accepted = set(self._source_observations) if failed else {item['callId'] for item in evidence}
+        except Exception:
+            return
+        for call_id in accepted:
+            instance = self._source_observations.pop(call_id, None)
+            if instance is not None:
+                try:
+                    self.observations.safe_finish(instance, failed=failed)
+                except Exception:
+                    pass
 
     def _source_read_barrier_receipt(self):
         from .failed_mcp_evidence import safe_source_read_barrier
@@ -661,6 +695,11 @@ class KiroMcpReader:
                 else:
                     result = self.policy.permission(params)
                 await self._send({"jsonrpc": "2.0", "id": message["id"], "result": result})
+                allowed_ids = {option.get('optionId') for option in params.get('options', [])
+                               if isinstance(option, dict) and option.get('kind') == 'allow_once'}
+                if (not self._pending_offload and result.get('outcome', {}).get('outcome') == 'selected'
+                        and result['outcome'].get('optionId') in allowed_ids):
+                    self._begin_source_observation(params.get('toolCall', {}).get('toolCallId'))
             else:
                 # No fs/terminal/auth callback/network capability is exposed to
                 # headless collection. First OAuth approval is a visible CLI step.
@@ -798,6 +837,7 @@ class KiroMcpReader:
                 except ValueError:
                     raise _error("FIGMA_MCP_EVIDENCE_INCOMPLETE", "추가 Figma MCP 읽기 결과 또는 도구 미지원 근거를 확인하지 못했습니다.",
                                  "SUPPLEMENTAL_TOOLS_UNOBSERVED") from None
+                self._finish_source_observations(evidence)
                 return collected
         except TimeoutError:
             primary = _error("FIGMA_MCP_AUTH_REQUIRED" if not self.connected else "FIGMA_MCP_TIMEOUT",
@@ -809,6 +849,7 @@ class KiroMcpReader:
             self._capture_failure(error)
             raise
         finally:
+            self._finish_source_observations(failed=True)
             self.key = ""
             if self._process is not None:
                 if self._owned is None:
