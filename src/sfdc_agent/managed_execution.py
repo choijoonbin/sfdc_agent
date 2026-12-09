@@ -56,10 +56,10 @@ async def _parse_request(request: Request, model=ExecutionRequest):
     return await _parse_managed_request(request, model, max_bytes=_REQUEST_BYTES)
 
 
-def _execution_budget(payload: ExecutionRequest, physical: int) -> float:
+def _execution_budget(payload: ExecutionRequest, physical: int, *, started_at=None) -> float:
     if payload.timeoutSeconds > physical:
         raise HTTPException(409, "LIMIT_MISMATCH")
-    remaining = payload.deadlineEpochSeconds - time()
+    remaining = payload.deadlineEpochSeconds - (time() if started_at is None else started_at)
     if remaining <= 0:
         raise HTTPException(410, "EXECUTION_DEADLINE_EXPIRED")
     if remaining > payload.timeoutSeconds + 30:
@@ -171,7 +171,8 @@ def _requires_remote_figma(payload: ExecutionRequest) -> bool:
 async def _execute(payload: ExecutionRequest) -> ExecutionResult:
     provider_environment = remote_figma_environment(payload.executionScope, **figma_arguments(payload, "EXECUTION")) if _requires_remote_figma(payload) else {}
     binary, runner, physical = _runner_configuration()
-    timeout = _execution_budget(payload, physical)
+    started_at = time()
+    timeout = _execution_budget(payload, physical, started_at=started_at)
     directory = None
     keep = False
     context = None
@@ -211,6 +212,8 @@ async def _execute(payload: ExecutionRequest) -> ExecutionResult:
                         else:
                             directory = output_directory(payload)
                         environment['SFDC_ANALYSIS_OUTPUT'] = str(directory)
+                        if payload.kind == 'STORY':
+                            environment['SFDC_STORY_ANALYSIS_DEADLINE_MS'] = str(int((started_at + timeout) * 1000))
                     output = await _run_process(binary, runner, scratch, timeout, encoded, environment)
                     context.phase('validating')
                     result = _parse_result(output, payload.operation)

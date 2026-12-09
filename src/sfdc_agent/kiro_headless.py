@@ -105,6 +105,8 @@ def parse_output(stdout: bytes, *, diagnostics=None) -> dict:
                     raise ValueError
                 terminal = data
             if event_type in {"runError", "runInterrupted"}:
+                if diagnostics is not None:
+                    diagnostics["stream_completion"] = "run-error" if event_type == "runError" else "interrupted"
                 raise SessionError("KIRO_HEADLESS_INCOMPLETE", "Kiro 헤드리스 작업이 완료되지 않았습니다.")
             if event_type == "sessionUpdate":
                 update = data["update"]
@@ -121,17 +123,28 @@ def parse_output(stdout: bytes, *, diagnostics=None) -> dict:
             raise ValueError
     except (ValueError, TypeError, KeyError, RecursionError):
         raise SessionError("KIRO_HEADLESS_INVALID", "Kiro 헤드리스 응답 형식이 올바르지 않습니다.") from None
-    if not terminal or terminal.get("status") != "success" or terminal.get("stopReason") != "end_turn":
+    if terminal is None or terminal.get("status") != "success" or terminal.get("stopReason") != "end_turn":
+        if diagnostics is not None:
+            reason = terminal.get("stopReason") if terminal is not None else None
+            diagnostics["stream_completion"] = "missing-terminal" if terminal is None else (
+                "terminal-non-success" if terminal.get("status") != "success" else "terminal-non-end-turn"
+            )
+            if isinstance(reason, str) and reason in {"end_turn", "max_tokens", "stop_sequence", "cancelled", "refusal"}:
+                diagnostics["terminal_stop_reason"] = reason
         raise SessionError("KIRO_HEADLESS_INCOMPLETE", "Kiro 헤드리스 작업이 완료되지 않았습니다.")
     text = terminal.get("finalText")
     if terminal.get("finalTextTruncated") is True:
         streamed = "".join(chunks)
         if not isinstance(text, str) or not text or not streamed.startswith(text) or len(streamed) <= len(text):
+            if diagnostics is not None:
+                diagnostics["stream_completion"] = "truncated-final-text-unverified"
             raise SessionError("KIRO_HEADLESS_INCOMPLETE", "Kiro 헤드리스 응답이 잘렸습니다.")
         text = streamed
     elif terminal.get("finalTextTruncated") is not False:
         raise SessionError("KIRO_HEADLESS_INVALID", "Kiro 헤드리스 응답 형식이 올바르지 않습니다.")
     if not isinstance(text, str) or not text.strip():
+        if diagnostics is not None:
+            diagnostics["stream_completion"] = "empty-final-text"
         raise SessionError("KIRO_HEADLESS_INCOMPLETE", "Kiro 모델 응답이 비어 있습니다.")
     if len(text.encode("utf-8", errors="replace")) > _ANSWER_LIMIT:
         raise SessionError("KIRO_OUTPUT_TOO_LARGE", "Kiro 출력이 허용된 크기를 초과했습니다.")
@@ -351,6 +364,7 @@ class HeadlessKiroSession:
         result = None
         primary = None
         stage = "identity"
+        observation = None
         diagnostics = {"exit_status": None, "stdout_bytes": None, "parsed_events": 0}
         try:
             home = Path(root)
@@ -424,6 +438,16 @@ class HeadlessKiroSession:
             return result
         except BaseException as error:
             primary = error
+            if self.purpose == "story" and (
+                isinstance(error, asyncio.CancelledError)
+                or isinstance(error, SessionError) and error.code == "KIRO_TIMEOUT"
+            ):
+                timing = observation.receipt() if observation is not None else {}
+                logger.info("Kiro Story wait ended %s", json.dumps({
+                    "stage": stage, "outcome": "cancelled" if isinstance(error, asyncio.CancelledError) else "timed-out",
+                    "elapsedMs": max(0, round((loop.time() - started) * 1000)),
+                    **timing,
+                }))
             if isinstance(error, SessionError):
                 code = error.code if error.code in _FAILURE_CODES else "KIRO_SESSION_FAILED"
                 image_failure = getattr(error, "image_delivery_validation", None)
