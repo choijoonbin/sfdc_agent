@@ -177,6 +177,30 @@ class ResponseObserverTests(unittest.TestCase):
 
 
 class ResponseOwnershipTests(unittest.TestCase):
+    def test_supported_waiting_and_repair_turns_keep_an_empty_preview_while_legacy_counts_stay_compatible(self):
+        observations = ExecutionObservations(lambda: True, lambda _event: None, clock=lambda: 1000)
+        first = observations.start_model('screen.generate', public_response=True)
+        waiting = observations.snapshot()['model']
+        self.assertEqual(len(waiting), 9)
+        self.assertEqual((waiting['responseText'], waiting['responseTruncated']), ('', False))
+        self.assertEqual(waiting['characters'], 0)
+        self.assertIsNone(waiting['firstOutputAt'])
+        self.assertIsNone(waiting['lastOutputAt'])
+        observations.model_output(first, 10)
+        observations.model_response(first, '이전 응답', False)
+        observations.finish_model(first)
+        second = observations.start_model('screen.repair', public_response=True)
+        repair = observations.snapshot()['model']
+        self.assertNotEqual(first, second)
+        self.assertEqual((repair['responseText'], repair['responseTruncated']), ('', False))
+        self.assertEqual(repair['characters'], 0)
+        self.assertIsNone(repair['firstOutputAt'])
+        observations.start_model('story.generate')
+        legacy = observations.snapshot()['model']
+        self.assertEqual(len(legacy), 7)
+        self.assertNotIn('responseText', legacy)
+        self.assertNotIn('responseTruncated', legacy)
+
     def test_preview_only_publication_advances_timestamp_and_late_or_failed_callbacks_are_ignored(self):
         observations = ExecutionObservations(lambda: True, lambda _event: None, clock=lambda: 1000)
         first = observations.start_model('screen.generate')

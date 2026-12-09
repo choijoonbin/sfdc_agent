@@ -406,7 +406,7 @@ class HeadlessKiroSession:
                 observation = AnalysisMessageObserver(observation, callback)
             if observations:
                 try:
-                    model_instance = observations.start_model(operation)
+                    model_instance = observations.start_model(operation, public_response=True)
                 except Exception:
                     model_instance = None
                 if model_instance:

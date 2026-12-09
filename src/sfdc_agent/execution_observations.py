@@ -91,7 +91,7 @@ class ExecutionObservations:
         except Exception:
             pass
 
-    def start_model(self, operation):
+    def start_model(self, operation, *, public_response=False):
         if not self.alive() or operation not in OPERATIONS:
             return None
         instance = self.safe_begin("await-ai", operation)
@@ -100,6 +100,8 @@ class ExecutionObservations:
         started = max(self.clock(), self.model['startedAt'] + 1 if self.model else 0)
         self.model = {"instance": instance, "operation": operation, "characters": 0,
                       "startedAt": started, "firstOutputAt": None, "lastOutputAt": None, "completedAt": None}
+        if public_response is True:
+            self.model.update(responseText='', responseTruncated=False)
         self.model_finished = False
         return instance
 

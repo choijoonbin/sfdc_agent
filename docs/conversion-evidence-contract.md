@@ -52,6 +52,8 @@ MCP 메타데이터·디자인 구조·원본 이미지는 호스트가 승인�
 
 preview는 최대 20Hz로 합쳐 보내고 EOF에 남은 안전 본문을 flush합니다. 본문만 바뀌어도 `lastOutputAt`을 증가시켜 동일 수신량의 오래된 snapshot이 최신 본문을 덮지 않게 합니다. 수신 글자 수는 마스킹·절단 전 실제 수신량으로 유지하며 preview 길이와 같지 않습니다. 표시 실패·오래된 호출·종료된 호출의 callback은 실행이나 결과를 다시 처리하지 않습니다. 프롬프트·thought·tool 원문은 진행 채널에 포함하지 않고, 이 읽기용 출력으로 결과 검증·승인·최종 산출물 저장을 대신하지 않습니다.
 
+공개 본문을 지원하는 Headless 호출은 시작 snapshot부터 `responseText:""`, `responseTruncated:false`를 선언해 첫 응답 대기·보정 호출 전환에서도 같은 읽기 창을 유지합니다. 수신량 전용 호출은 기본 `start_model(operation)`의 기존 7필드 형식을 유지합니다.
+
 Main Agent는 `SFDC_AGENT_MANAGED_ONLY=1`로 실행합니다. HTTP 경로는 `/health`, 서비스 Bearer 인증을 사용하는 `/internal/v1/`, 실행별 인증을 사용하는 `/internal/kiro/sessions`입니다. 파일럿 `/runs`, SQLite 프롬프트 `/internal/prompts`, 로컬 디자인 후보 API는 404이며 `/health`는 전역 SQLite 활성 프롬프트를 조회하지 않습니다.
 
 - `SFDC_AGENT_EXECUTION_TOKEN`은 Spring–Agent 서비스 Bearer이며 Node 자식에게 전달하지 않습니다.
