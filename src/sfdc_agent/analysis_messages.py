@@ -8,6 +8,7 @@ import json
 import re
 
 from .strict_json import decode_json
+from .public_response_text import PublicResponseText
 
 VERSION = 1
 OPERATIONS = frozenset({"screen.review-plan", "screen.analyze.local", "screen.plan",
@@ -15,13 +16,19 @@ OPERATIONS = frozenset({"screen.review-plan", "screen.analyze.local", "screen.pl
 MAX_MESSAGES = 12
 MAX_TEXT = 360
 _PREFIX = re.compile(r'^\s*\{\s*"sfdcAnalysisStream"\s*:\s*1\s*,\s*"messages"\s*:\s*\[')
-_SECRETS = re.compile(r'(?i)(?:bearer\s+\S+|ksk_[a-z0-9_\-]{8,}|(?:api[_-]?key|access[_-]?token)\s*[:=])')
 
 
 def public_text(value):
-    return (isinstance(value, str) and bool(value.strip()) and len(value) <= MAX_TEXT
-            and not any(ord(char) < 32 or 127 <= ord(char) <= 159 for char in value)
-            and not _SECRETS.search(value))
+    if (not isinstance(value, str) or not value.strip() or len(value) > MAX_TEXT
+            or any(ord(char) < 32 or 127 <= ord(char) <= 159 for char in value)):
+        return False
+    # Notes retain their existing reject-only contract. Use the same bounded
+    # credential/PII inspection as optional previews, without changing canonical
+    # model output or inventing a replacement observation for an unsafe note.
+    preview = PublicResponseText(limit=MAX_TEXT)
+    preview.feed(value)
+    safe, clipped = preview.finish()
+    return safe == value and not clipped
 
 
 def wrap_prompt(text):

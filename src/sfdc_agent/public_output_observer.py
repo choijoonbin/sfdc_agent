@@ -6,12 +6,13 @@ from hashlib import sha256
 from .strict_json import decode_json
 from .execution_observations import MAX_CHARACTERS
 from .public_response_text import PublicResponseText
+from .public_response_summary import PublicResponseSummary
 
 
 class PublicOutputObserver:
     MAX_LINE = 2 * 1024 * 1024
 
-    def __init__(self, observation, on_output, *, on_response=None, clock=monotonic):
+    def __init__(self, observation, on_output, *, on_response=None, operation=None, on_summary=None, clock=monotonic):
         self.observation = observation
         self.on_output = on_output
         self.characters = 0
@@ -23,6 +24,9 @@ class PublicOutputObserver:
         self.response_clock = clock
         self.response_sent = None
         self.response_sent_at = None
+        self.on_summary = on_summary
+        self.summary = PublicResponseSummary(operation) if callable(on_summary) else None
+        self.summary_sent = None
         self.public_characters = 0
         self.public_digest = sha256()
 
@@ -79,26 +83,40 @@ class PublicOutputObserver:
                 self.on_output(self.characters)
                 if self.response is not None:
                     self.response.feed(text)
-                    self._publish_response()
+                if self.summary is not None:
+                    self.summary.feed(text)
+                self._publish_response()
         except (ValueError, TypeError, AttributeError, RecursionError):
             return
 
     def _publish_response(self, *, force=False):
-        if self.response is None or not callable(self.on_response):
-            return
-        value = self.response.snapshot()
         now = self.response_clock()
-        if value == self.response_sent or not value[0] or (not force and self.response_sent_at is not None
-                and now - self.response_sent_at < 0.05):
+        if not force and self.response_sent_at is not None and now - self.response_sent_at < 0.05:
             return
-        try:
-            self.on_response(*value)
-            self.response_sent = value
+        published = False
+        if self.response is not None and callable(self.on_response):
+            value = self.response.snapshot()
+            if value != self.response_sent and value[0]:
+                try:
+                    self.on_response(*value)
+                    self.response_sent = value
+                    published = True
+                except Exception:
+                    # Optional display failures never disable sibling channels.
+                    self.on_response = None
+                    self.response = None
+        if self.summary is not None and callable(self.on_summary):
+            value = self.summary.snapshot()
+            if value != self.summary_sent:
+                try:
+                    self.on_summary(value)
+                    self.summary_sent = value
+                    published = True
+                except Exception:
+                    self.on_summary = None
+                    self.summary = None
+        if published:
             self.response_sent_at = now
-        except Exception:
-            # Text preview failure must not disable numeric observation or work.
-            self.on_response = None
-            self.response = None
 
     def finish(self):
         """EOF is also a complete final JSONL record, even without a trailing LF."""
@@ -111,6 +129,9 @@ class PublicOutputObserver:
         self.discarding = False
         if not self.disabled and self.response is not None:
             self.response.finish()
+        if not self.disabled and self.summary is not None:
+            self.summary.finish()
+        if not self.disabled:
             self._publish_response(force=True)
 
     def receipt(self):

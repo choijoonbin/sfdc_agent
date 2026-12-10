@@ -411,9 +411,12 @@ class HeadlessKiroSession:
                     model_instance = None
                 if model_instance:
                     from .public_output_observer import PublicOutputObserver
+                    summary_callback = getattr(observations, 'model_summary', None)
                     observation = PublicOutputObserver(observation,
                         lambda count: observations.model_output(model_instance, count),
-                        on_response=lambda text, truncated: observations.model_response(model_instance, text, truncated))
+                        on_response=lambda text, truncated: observations.model_response(model_instance, text, truncated),
+                        operation=operation,
+                        on_summary=(lambda summary: summary_callback(model_instance, summary)) if callable(summary_callback) else None)
             diagnostics = {"exit_status": None, "stdout_bytes": None, "parsed_events": 0}
             status, output = await _execute(binary, args, workspace, env, remaining, prompt=transport_prompt, observation=observation)
             performance.update(observation.receipt())

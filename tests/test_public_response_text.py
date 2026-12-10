@@ -1,4 +1,5 @@
 import asyncio
+import json
 from time import monotonic
 import unittest
 
@@ -6,7 +7,7 @@ from sfdc_agent.execution_observations import ExecutionObservations
 from sfdc_agent.kiro_headless import HeadlessKiroSession
 from sfdc_agent.managed_execution_progress import ExecutionContext
 from sfdc_agent.public_output_observer import PublicOutputObserver
-from sfdc_agent.public_response_text import MAX_RESPONSE_TEXT, PublicResponseText, REDACTED
+from sfdc_agent.public_response_text import MAX_RESPONSE_TEXT, MAX_INSPECTION_BUFFER, PublicResponseText, REDACTED
 from tests.test_analysis_messages import Observation
 from tests import test_kiro_headless as headless_fixtures
 from tests.test_kiro_headless import TEST_KEY, completed, stream, update
@@ -113,6 +114,74 @@ class ResponseRedactionTests(unittest.TestCase):
         short.feed('첫 문장\r')
         short.feed('\n다음\t문장\x00\x1b\x7f\x85\ud800')
         self.assertEqual(short.finish(), ('첫 문장\n다음\t문장', False))
+
+    def test_unicode_escaped_credential_keys_separators_and_nested_json_are_inspected_without_value_leaks(self):
+        secret = 'SyntheticOpaqueCredentialValue'
+        encoded = ''.join('\\u%04x' % ord(char) for char in 'authorization')
+        bodies = [r'{"api\u005fkey":"' + secret + '"}',
+                  r'{"access\u005ftoken"\u003a"' + secret + '"}',
+                  '{"' + encoded + '":"' + secret + '"}']
+        for outer in range(4):
+            body = bodies[0]
+            for _ in range(outer): body = json.dumps(body)
+            bodies.append(body)
+        for body in bodies:
+            with self.subTest(body=body[:40]):
+                response = PublicResponseText()
+                for char in '앞 ' + body + '\n다음 줄':
+                    visible, _ = response.feed(char)
+                    self.assertNotIn(secret[:8], visible)
+                    self.assertLessEqual(len(response.pending), MAX_INSPECTION_BUFFER)
+                visible, _ = response.finish()
+                self.assertIn(REDACTED, visible)
+                self.assertNotIn(secret, visible)
+                self.assertTrue(visible.endswith('\n다음 줄'))
+
+    def test_minimum_personal_data_patterns_are_masked_across_chunks_and_line_breaks(self):
+        cases = ['fixture.name+review@example.invalid', 'a' * 60 + '@' + 'b' * 80 + '.example.invalid',
+                 '010-1234-5678', '+82 10 1234 5678', '011-123-4567', '010-\r\n1234-5678',
+                 '900101-1234567', '900101\n1234567']
+        for value in cases:
+            with self.subTest(value=value[:20]):
+                response = PublicResponseText()
+                for char in '앞 ' + value + ' 뒤':
+                    visible, _ = response.feed(char)
+                    self.assertNotIn(value.replace('\r\n', '\n'), visible)
+                    self.assertLessEqual(len(response.pending), MAX_INSPECTION_BUFFER)
+                visible, _ = response.finish()
+                self.assertEqual(visible, '앞 ' + REDACTED + ' 뒤')
+
+    def test_normal_code_escapes_are_not_rewritten_and_split_surrogates_become_valid_unicode(self):
+        body = r'const newline = "\\n"; const unicode = "\\u0041"; const quote = "\\\"";'
+        response = PublicResponseText()
+        for char in body: response.feed(char)
+        self.assertEqual(response.finish(), (body, False))
+        response = PublicResponseText()
+        response.feed('앞\ud83d'); response.feed('\ude80\r'); response.feed('\n뒤\ud800')
+        self.assertEqual(response.finish(), ('앞🚀\n뒤', False))
+
+    def test_beyond_supported_escape_depth_fails_closed_before_a_later_plain_key(self):
+        body = r'{"api\u005fkey":"DeepSyntheticCredential"}'
+        for _ in range(6): body = json.dumps(body)
+        response = PublicResponseText()
+        for char in body + ' password="OtherSyntheticCredential"\n다음': response.feed(char)
+        visible, _ = response.finish()
+        self.assertNotIn('DeepSyntheticCredential', visible)
+        self.assertNotIn('OtherSyntheticCredential', visible)
+        self.assertIn(REDACTED, visible)
+        self.assertTrue(visible.endswith('\n다음'))
+
+    def test_head_retention_for_facts_has_the_same_sanitization_without_mutating_input(self):
+        body = '내용 ' + 'a' * 500 + ' api_key="NeverVisibleCredential"'
+        original = body
+        response = PublicResponseText(limit=360, retain='head')
+        for at in range(0, len(body), 31): response.feed(body[at:at + 31])
+        visible, clipped = response.finish()
+        self.assertEqual(visible, body[:360])
+        self.assertTrue(clipped)
+        self.assertEqual(body, original)
+        for invalid in [0, MAX_RESPONSE_TEXT + 1, True]:
+            with self.assertRaises(ValueError): PublicResponseText(limit=invalid)
 
 
 class ResponseObserverTests(unittest.TestCase):

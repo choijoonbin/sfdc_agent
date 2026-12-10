@@ -124,9 +124,10 @@ class ExecutionContext:
     mcp_analysis_image_source: dict | None = None
     events: list = field(default_factory=list)
     sequence: int = 0
+    journal_limited: bool = False
 
     def __post_init__(self):
-        self.observations = ExecutionObservations(self.alive, self._append)
+        self.observations = ExecutionObservations(self.alive, self._append, lock=_LOCK)
 
     def alive(self):
         return not self.closed and self.expires > monotonic() and (not self.token or managed_context_alive(self.token))
@@ -144,9 +145,10 @@ class ExecutionContext:
                 self.phase(phase)
 
     def phase(self, phase):
-        if self.alive() and phase in _PHASES and self.view.get('phase') != phase:
-            self.view = {'status': 'running', 'phase': phase}
-            self._append({'type': 'phase', 'phase': phase})
+        with _LOCK:
+            if self.alive() and phase in _PHASES and self.view.get('phase') != phase:
+                self.view = {'status': 'running', 'phase': phase}
+                self._append({'type': 'phase', 'phase': phase})
 
     def ai_message(self, text, operation):
         from .analysis_messages import OPERATIONS, public_text
@@ -155,6 +157,11 @@ class ExecutionContext:
 
     def _append(self, value):
         with _LOCK:
+            if value.get('type') != 'step':
+                self.observations.activity()
+            if self.sequence >= 64 and not self.journal_limited:
+                self.journal_limited = True
+                self.observations.limit_journal()
             # The durable owner reserves 255/256 for actual result persistence.
             if self.sequence >= 240:
                 return
@@ -164,12 +171,14 @@ class ExecutionContext:
 
     def snapshot(self):
         with _LOCK:
-            return {'schemaVersion': 2, 'jobId': self.job_id, 'attempt': self.attempt,
+            return {'schemaVersion': 3, 'jobId': self.job_id, 'attempt': self.attempt,
                     'phase': self.view.get('phase', 'connecting'), 'events': list(self.events),
-                    'telemetry': self.observations.snapshot()}
+                    'telemetry': self.observations.snapshot(),
+                    'observation': self.observations.state_snapshot(self.journal_limited)}
 
     async def close(self):
         self.closed = True
+        self.observations.close_state()
         self.mcp_analysis_image_source = None
         async def cleanup():
             await asyncio.gather(*(session.close() for session in self.sessions), return_exceptions=True)

@@ -105,12 +105,12 @@ class ExecutionObservationTests(unittest.TestCase):
             instance = self.view.safe_begin('prepare-source')
             self.view.safe_finish(instance)
         self.assertEqual(len(self.view.steps), 96)
-        self.assertEqual(len(self.events), 192)
+        self.assertEqual(len(self.events), 240)
         context = ExecutionContext('fixture', 1, None, 'screen', 'headless', None, False, monotonic() + 10)
         for _ in range(300):
             context._append({'type': 'phase', 'phase': 'validating'})
         snapshot = context.snapshot()
-        self.assertEqual(snapshot['schemaVersion'], 2)
+        self.assertEqual(snapshot['schemaVersion'], 3)
         self.assertEqual(snapshot['events'][-1]['sequence'], 240)
         self.assertEqual(len(snapshot['events']), 64)
 

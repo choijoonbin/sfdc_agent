@@ -1,7 +1,9 @@
 import json
+from time import monotonic
 import unittest
 
 from sfdc_agent.analysis_messages import AnalysisMessageObserver, public_text, unwrap_result, wrap_prompt
+from sfdc_agent.managed_execution_progress import ExecutionContext
 from tests.test_kiro_headless import completed, stream, update
 
 
@@ -95,3 +97,43 @@ class AnalysisMessageTests(unittest.TestCase):
         observer = AnalysisMessageObserver(Observation(), observed.append)
         observer.feed(stream(completed(finalText=envelope(['항목을 확인했습니다.'] * 100))))
         self.assertEqual(len(observed), 12)
+
+    def test_notes_share_preview_credential_and_personal_data_inspection_without_rewriting_the_result(self):
+        unsafe = [r'api\u005fkey="SyntheticOpaqueValue"', 'Basic SyntheticOpaqueValue',
+                  'gho_SyntheticOpaqueValue', '-----BEGIN PRIVATE KEY----- SyntheticOpaqueValue',
+                  'fixture.name@example.invalid', '010-1234-5678', '+82 10 1234 5678',
+                  '900101-1234567', r'Bearer\nSyntheticOpaqueValue']
+        for note in unsafe:
+            with self.subTest(note=note[:24]):
+                self.assertFalse(public_text(note))
+                result = {'source': 'unchanged literal ' + note}
+                text = envelope([note], result)
+                canonical = text.encode()
+                underlying, observed = Observation(), []
+                observer = AnalysisMessageObserver(underlying, observed.append)
+                raw = stream(*(update('agent_message_chunk', content={'type': 'text', 'text': char}) for char in text),
+                             completed(finalText=text))
+                for at in range(0, len(raw), 7): observer.feed(raw[at:at + 7])
+                self.assertEqual(observed, [])
+                self.assertEqual(bytes(underlying.data), raw)
+                self.assertEqual(text.encode(), canonical)
+                self.assertEqual(json.loads(unwrap_result(text)), result)
+
+    def test_safe_notes_keep_literal_escapes_order_and_existing_count_contract(self):
+        notes = [r'구분 기호 "\\n"과 Unicode "\\u0041"을 확인했습니다.', '조회 버튼이 있습니다.'] * 6
+        self.assertTrue(all(public_text(note) for note in notes))
+        underlying, observed = Observation(), []
+        observer = AnalysisMessageObserver(underlying, observed.append)
+        raw = stream(completed(finalText=envelope(notes)))
+        observer.feed(raw)
+        self.assertEqual(observed, notes)
+        self.assertEqual(observer.count, 12)
+        self.assertEqual(bytes(underlying.data), raw)
+
+    def test_direct_context_note_callback_cannot_bypass_shared_inspection(self):
+        context = ExecutionContext('fixture', 1, None, 'screen', 'headless', None, False, monotonic() + 10)
+        context.ai_message('fixture@example.invalid', 'screen.review-plan')
+        context.ai_message(r'api\u005fkey="SyntheticOpaqueValue"', 'screen.review-plan')
+        context.ai_message('화면에 조회 버튼이 있습니다.', 'screen.review-plan')
+        notes = [event['text'] for event in context.events if event['type'] == 'ai-message']
+        self.assertEqual(notes, ['화면에 조회 버튼이 있습니다.'])
