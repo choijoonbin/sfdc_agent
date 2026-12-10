@@ -23,7 +23,7 @@ ANSWER = '{"fixture":"completed"}'
 
 
 class HeadlessLifecycleTests(unittest.IsolatedAsyncioTestCase):
-    def fake_cli(self, *, inherited_stdout=False, hang=False, child_on_identity=False):
+    def fake_cli(self, *, inherited_stdout=False, hang=False, child_on_identity=False, partial=False):
         directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
         executable = directory / 'fake-kiro'
         executable.write_text(f'#!{sys.executable}\n' + dedent(f'''\
@@ -48,6 +48,9 @@ class HeadlessLifecycleTests(unittest.IsolatedAsyncioTestCase):
             else:
                 sys.stdin.read()
                 marker.joinpath('parent-pid').write_text(str(os.getpid()))
+                if {partial!r}:
+                    print(json.dumps({{'type':'sessionUpdate','data':{{'update':{{'sessionUpdate':'agent_message_chunk',
+                        'content':{{'type':'text','text':'synthetic private partial output'}}}}}}}}), flush=True)
                 if {hang!r}:
                     time.sleep(60)
                 print(json.dumps({{'type':'runFinished','data':{{'status':'success','stopReason':'end_turn',
@@ -94,12 +97,19 @@ class HeadlessLifecycleTests(unittest.IsolatedAsyncioTestCase):
             await session.close()
 
     async def test_timeout_retains_primary_code_and_kills_detached_term_ignoring_writer(self):
-        directory = self.fake_cli(hang=True, inherited_stdout=True)
+        directory = self.fake_cli(hang=True, inherited_stdout=True, partial=True)
         session = HeadlessKiroSession(KEY)
         try:
-            with self.assertRaises(SessionError) as failed:
+            with self.assertLogs('sfdc_agent.kiro_headless', level='INFO') as logs, self.assertRaises(SessionError) as failed:
                 await session.call('prompt', {'text': 'synthetic fixture'}, timeout=1.5)
             self.assertEqual(failed.exception.code, 'KIRO_TIMEOUT')
+            waiting = next(message for message in logs.output if 'Kiro Story wait ended ' in message)
+            timing = json.loads(waiting.split('Kiro Story wait ended ', 1)[1])
+            self.assertEqual(timing['stage'], 'model')
+            self.assertEqual(timing['outcome'], 'timed-out')
+            self.assertEqual(timing['firstContentStatus'], 'observed')
+            self.assertIsInstance(timing['firstContentMs'], int)
+            self.assertNotIn('synthetic private partial output', '\n'.join(logs.output))
             self.assert_not_running((directory / 'parent-pid').read_text())
             self.assert_not_running((directory / 'child-pid').read_text())
             self.assertFalse(Path((directory / 'workspace').read_text()).exists())

@@ -6,13 +6,13 @@ import json
 import re
 from urllib.parse import parse_qs, urlsplit
 
+from .analysis_source_blob import is_scoped_source_blob
 from .strict_json import loads
 from .logical_scope_contract import validate_logical_scope, validate_scope_review
 
 _HASH = re.compile(r'^[a-f0-9]{64}$')
 _ENGINES = {'NOVA', 'KIRO'}
 _MAX_BYTES = 3 * 1024 * 1024
-_MAX_SOURCE_BLOB_BYTES = 18 * 1024 * 1024
 _ACTUAL = {'REST_FIRST': {'REST', 'LOCAL_FILE'}, 'REST_ONLY': {'REST'},
            'MCP_ONLY': {'MCP'}, 'LOCAL_FILE': {'LOCAL_FILE'}}
 
@@ -193,13 +193,7 @@ def validate_checkpoint(payload, checkpoint):
                         if payload.operation == 'GENERATE' else None)
         actual, storage = contract['actualAcquisition'], captured.get('sourceStorage')
         blob = captured.get('sourceBlob')
-        if 'sourceBlob' in captured and (not isinstance(blob, dict)
-                or set(blob) != {'schemaVersion', 'tenantId', 'workspaceId', 'sha256', 'sizeBytes'}
-                or type(blob['schemaVersion']) is not int or blob['schemaVersion'] != 1
-                or blob['tenantId'] != str(payload.executionScope.tenantId)
-                or blob['workspaceId'] != str(payload.executionScope.workspaceId)
-                or not _hash(blob['sha256']) or type(blob['sizeBytes']) is not int
-                or not 0 < blob['sizeBytes'] <= _MAX_SOURCE_BLOB_BYTES or blob['sizeBytes'] % 4
+        if 'sourceBlob' in captured and (not is_scoped_source_blob(blob, payload.executionScope)
                 or 'plan' in source_input or 'snapshot' in captured or storage not in {'nova-plan', 'snapshot'}):
             raise _invalid()
         if actual == 'MCP':

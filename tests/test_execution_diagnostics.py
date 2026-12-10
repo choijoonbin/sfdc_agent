@@ -147,7 +147,7 @@ analysis.sourceEvidence = {schemaVersion:2,rawSnapshotSha256:'a'.repeat(64),scen
 const raw = Buffer.from(JSON.stringify({analysis,input:{request,plan:'opaque-protocol-fixture',screenInput:{schemaVersion:1,
   sourceAcquisition:'REST_FIRST',actualAcquisition:'REST',sourceDigest:'a'.repeat(64),sceneSha256:'d'.repeat(64),sourceStorage:'nova-plan'}}}));
 """
-        original = 'const raw = Buffer.from(JSON.stringify({analysis,input:{request}}));'
+        original = "const raw = Buffer.from(JSON.stringify(request.kind === 'STORY' ? analysis : {analysis,input:{request}}));"
         self.assertIn(original, fixtures.ANALYSIS_SCRIPT)
         self.write_runner(fixtures.ANALYSIS_SCRIPT.replace(original, replacement))
         payload = {**fixtures.EXECUTION, 'sourceAcquisition': 'REST_FIRST', 'renderNodeId': '1:2',

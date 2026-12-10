@@ -86,6 +86,24 @@ class StreamTests(unittest.TestCase):
                 self.assertEqual(error.exception.code, code)
                 self.assertNotIn(TEST_KEY, str(error.exception))
 
+    def test_classifies_incomplete_stream_without_retaining_untrusted_stop_text(self):
+        for body, completion, stop in (
+            (stream(update("agent_message_chunk", content={"type": "text", "text": TEST_KEY})),
+             "missing-terminal", None),
+            (stream({"type": "runInterrupted", "data": {"reason": TEST_KEY}}), "interrupted", None),
+            (stream(completed(stopReason="max_tokens")), "terminal-non-end-turn", "max_tokens"),
+            (stream(completed(stopReason=TEST_KEY)), "terminal-non-end-turn", None),
+            (stream(completed(finalText=TEST_KEY, finalTextTruncated=True)), "truncated-final-text-unverified", None),
+        ):
+            with self.subTest(completion=completion):
+                diagnostics = {"parsed_events": 0}
+                with self.assertRaises(SessionError) as error:
+                    parse_output(body, diagnostics=diagnostics)
+                self.assertEqual(error.exception.code, "KIRO_HEADLESS_INCOMPLETE")
+                self.assertEqual(diagnostics["stream_completion"], completion)
+                self.assertEqual(diagnostics.get("terminal_stop_reason"), stop)
+                self.assertNotIn(TEST_KEY, json.dumps(diagnostics))
+
     def test_recovers_truncated_summary_from_streamed_chunks(self):
         prefix, suffix = '{"reason":', '"상담 이력"}'
         result = parse_output(stream(
