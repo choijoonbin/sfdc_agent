@@ -78,12 +78,19 @@ class StoryGeometryCheckpointTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'STORY_GEOMETRY_CHECKPOINT_INVALID'):
                     ExecutionRequest.model_validate({**request, 'analysis': wrap(altered)})
         for invalid in ([blob], [{**blob, 'sha256': 'b' * 64, 'tenantId': str(uuid4())}],
-                        [{**blob, 'sha256': letter * 64} for letter in ('c', 'd', 'e')], None):
+                        [{**blob, 'sha256': letter * 64} for letter in ('b', 'c', 'd', 'e', 'f')], None):
             with self.subTest(capture_descriptor=invalid):
                 altered = deepcopy(record)
                 altered['storyGeometry']['captureBlobs'] = invalid
                 with self.assertRaisesRegex(ValueError, 'STORY_GEOMETRY_CHECKPOINT_INVALID'):
                     ExecutionRequest.model_validate({**request, 'analysis': wrap(altered)})
+        for count in (3, 4):
+            with self.subTest(capture_count=count):
+                captures = [{**blob, 'sha256': letter * 64} for letter in 'bcde'[:count]]
+                extended = deepcopy(record)
+                extended['storyGeometry']['captureBlobs'] = captures
+                model = ExecutionRequest.model_validate({**request, 'analysis': wrap(compact_story(extended))})
+                self.assertEqual(model._story_geometry_blobs, (blob, *captures))
         legacy = {key: value for key, value in record.items() if key != 'storyGeometry'}
         historical = ExecutionRequest.model_validate({**request, 'analysis': wrap(legacy)})
         self.assertEqual(historical._story_geometry_blobs, ())
@@ -92,7 +99,8 @@ class StoryGeometryCheckpointTests(unittest.TestCase):
 class StoryGeometryObjectTransportTests(unittest.IsolatedAsyncioTestCase):
     async def test_story_analysis_publishes_and_generation_cold_loads_blob_before_running_node(self):
         analyze = story_payload()
-        values = [base64.b64encode(value) for value in (b'reviewed geometry', b'private capture A', b'private capture B')]
+        values = [base64.b64encode(value) for value in (
+            b'reviewed geometry', b'board capture', b'scrim capture', b'scrim supplement', b'vector capture')]
         document = story_record(analyze, values[0])
         blob = document['storyGeometry']['blob']
         captures = [{**blob, 'sha256': digest(value), 'sizeBytes': len(value)} for value in values[1:]]
@@ -157,8 +165,8 @@ class StoryGeometryObjectTransportTests(unittest.IsolatedAsyncioTestCase):
                                  for name in {step['step'] for step in events}} for events in executions]
             self.assertEqual(successful_steps, [
                 {'prepare-source': ['started', 'completed'], 'validate-output': ['started', 'completed'] * 2,
-                 'save-output': ['started', 'completed'] * 4},
-                {'prepare-source': ['started', 'completed'], 'restore-analysis': ['started', 'completed'] * 3,
+                 'save-output': ['started', 'completed'] * 6},
+                {'prepare-source': ['started', 'completed'], 'restore-analysis': ['started', 'completed'] * 5,
                  'validate-output': ['started', 'completed']},
             ])
             for key, unavailable in ((object_keys[1], b'X' * len(values[1])), (object_keys[2], None)):

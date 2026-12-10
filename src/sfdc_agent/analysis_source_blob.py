@@ -8,6 +8,7 @@ from urllib.parse import parse_qs, urlsplit
 from .strict_json import loads
 
 MAX_SOURCE_BLOB_BYTES = 18 * 1024 * 1024
+MAX_STORY_CAPTURE_BLOBS = 4
 _HASH = re.compile(r'[a-f0-9]{64}')
 _FIGMA_FILE = re.compile(r'/(?:design|file)/([A-Za-z0-9]{1,160})(?:/|$)')
 _REVISION = re.compile(r'[A-Za-z0-9_-]{1,160}')
@@ -45,7 +46,8 @@ def story_geometry_blobs(payload, checkpoint):
             or type(geometry['schemaVersion']) is not int or geometry['schemaVersion'] != 1):
         raise ValueError('STORY_GEOMETRY_CHECKPOINT_INVALID')
     captures = geometry.get('captureBlobs', [])
-    if not isinstance(captures, list) or len(captures) > 2:
+    # A reviewed board can carry two pinned scrim captures and one detached-vector capture.
+    if not isinstance(captures, list) or len(captures) > MAX_STORY_CAPTURE_BLOBS:
         raise ValueError('STORY_GEOMETRY_CHECKPOINT_INVALID')
     blobs = (geometry['blob'], *captures)
     url = urlsplit(payload.sourceReference)
