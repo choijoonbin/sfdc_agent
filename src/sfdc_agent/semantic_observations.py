@@ -17,7 +17,7 @@ MAX_SERIAL_GAP = 2048
 MAX_SAFE_INTEGER = 9_007_199_254_740_991
 _NUMBERED = re.compile(r'(agent|runner):([1-9][0-9]{0,15})')
 _STAGE = {'prepare-source': 'prepare', 'prepare-library': 'prepare', 'restore-analysis': 'prepare',
-          'analyze-source': 'analyze', 'generate-source': 'generate', 'repair-source': 'repair',
+          'analyze-source': 'analyze', 'checkpoint-output': 'analyze', 'generate-source': 'generate', 'repair-source': 'repair',
           'validate-output': 'validate', 'save-output': 'save', 'persist-result': 'register'}
 _AI_STEPS = {'prepare-ai', 'authenticate-ai', 'await-ai', 'receive-ai', 'validate-ai'}
 _OPERATION = {'screen.generate': 'generate', 'story.generate': 'generate', 'screen.repair': 'repair',

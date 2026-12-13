@@ -8,6 +8,7 @@ from threading import RLock
 from time import monotonic, time
 from urllib.parse import urlsplit, parse_qs
 from uuid import UUID
+from typing import Literal
 
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field
@@ -46,6 +47,13 @@ class Cancellation(BaseModel):
 class ProgressRead(BaseModel):
     model_config = ConfigDict(extra='forbid')
     executionScope: ExecutionScope
+
+
+class ObservationHealth(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    channel: Literal['runner']
+    state: Literal['open', 'closed']
+    partial: bool = Field(strict=True)
 
 
 class StepObservation(BaseModel):
@@ -125,6 +133,9 @@ class ExecutionContext:
     events: list = field(default_factory=list)
     sequence: int = 0
     journal_limited: bool = False
+    runner_expected: bool = False
+    runner_seen: bool = False
+    runner_deadline: float | None = None
 
     def __post_init__(self):
         self.observations = ExecutionObservations(self.alive, self._append, lock=_LOCK)
@@ -169,14 +180,48 @@ class ExecutionContext:
             self.events.append({'sequence': self.sequence, 'at': int(time() * 1000), **value})
             self.events[:] = self.events[-64:]
 
+    def expect_runner(self):
+        with _LOCK:
+            self.runner_expected = True
+            self.runner_seen = False
+            self.runner_deadline = monotonic() + 15
+
+    def runner_health(self, state, partial):
+        with _LOCK:
+            if not self.runner_expected:
+                return state == 'closed' and self.runner_seen
+            if state == 'closed' and not self.runner_seen:
+                return False
+            self.runner_seen = True
+            if partial:
+                self.observations.incomplete()
+            if state == 'closed':
+                self.runner_expected = False
+                self.runner_deadline = None
+            else:
+                self.runner_deadline = monotonic() + 15
+            return True
+
+    def finish_runner(self):
+        with _LOCK:
+            if self.runner_expected:
+                # A clean child acknowledges close before returning its result.
+                # Missing final confidence never changes that business result.
+                self.observations.incomplete()
+            self.runner_expected = False
+            self.runner_deadline = None
+
     def snapshot(self):
         with _LOCK:
+            if self.runner_expected and self.runner_deadline is not None and monotonic() >= self.runner_deadline:
+                self.observations.incomplete()
             return {'schemaVersion': 3, 'jobId': self.job_id, 'attempt': self.attempt,
                     'phase': self.view.get('phase', 'connecting'), 'events': list(self.events),
                     'telemetry': self.observations.snapshot(),
                     'observation': self.observations.state_snapshot(self.journal_limited)}
 
     async def close(self):
+        self.finish_runner()
         self.closed = True
         self.observations.close_state()
         self.mcp_analysis_image_source = None
@@ -289,6 +334,18 @@ def managed_execution_context(request):
     if context and not context.alive():
         raise HTTPException(403, 'The execution attempt ended.')
     return context
+
+
+@router.post('/observation-health', status_code=204)
+async def observe_health(request: Request):
+    """The child capability reports confidence, never extends execution leases."""
+    from .managed_http import parse_request
+    context = managed_execution_context(request)
+    if context is None or not context.alive():
+        raise _failure('EXECUTION_PROGRESS_UNAVAILABLE', 403)
+    value = await parse_request(request, ObservationHealth, max_bytes=256)
+    if not context.runner_health(value.state, value.partial):
+        raise _failure('EXECUTION_PROGRESS_INVALID', 422)
 
 
 @router.post('/observations', status_code=204)

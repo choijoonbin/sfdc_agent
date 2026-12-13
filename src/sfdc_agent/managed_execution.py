@@ -217,7 +217,11 @@ async def _execute(payload: ExecutionRequest) -> ExecutionResult:
                         environment['SFDC_ANALYSIS_OUTPUT'] = str(directory)
                         if payload.kind == 'STORY':
                             environment['SFDC_STORY_ANALYSIS_DEADLINE_MS'] = str(int((started_at + timeout) * 1000))
-                    output = await _run_process(binary, runner, scratch, timeout, encoded, environment)
+                    context.expect_runner()
+                    try:
+                        output = await _run_process(binary, runner, scratch, timeout, encoded, environment)
+                    finally:
+                        context.finish_runner()
                     context.phase('validating')
                     with observation_span(context, 'validate-output'):
                         result = _parse_result(output, payload.operation)

@@ -14,7 +14,7 @@ from .semantic_observations import SemanticObservations
 
 STEPS = frozenset({"prepare-source", "prepare-library", "restore-analysis", "analyze-source",
                    "prepare-ai", "authenticate-ai", "await-ai", "receive-ai", "validate-ai",
-                   "generate-source", "repair-source", "validate-output", "save-output"})
+                   "generate-source", "repair-source", "validate-output", "save-output", "checkpoint-output"})
 STATES = frozenset({"started", "completed", "failed", "skipped"})
 OPERATIONS = frozenset({"screen.review-plan", "screen.analyze.local", "screen.generate", "screen.repair",
                         "screen.analyze", "screen.metadata", "screen.capture", "screen.discovery",
@@ -191,6 +191,11 @@ class ExecutionObservations:
         if not self.alive() or not self.model or self.model['instance'] != instance:
             return False
         return self._state.set_summary(instance, self.model['operation'], summary)
+
+    @_locked
+    def incomplete(self):
+        """Transport confidence only; never changes the owning job or child facts."""
+        self._state.incomplete()
 
     @_locked
     def activity(self):
