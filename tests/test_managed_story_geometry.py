@@ -113,15 +113,27 @@ class StoryGeometryObjectTransportTests(unittest.IsolatedAsyncioTestCase):
         object_keys = [storage.object_key('figma-sources', key) for key in keys]
         scratches = []
         executions = []
+        runner_lifecycles = []
 
         @asynccontextmanager
         async def progress(*_):
             steps = []
             executions.append(steps)
+            lifecycle = []
+            runner_lifecycles.append(lifecycle)
+            def expect_runner():
+                self.assertEqual(lifecycle, [])
+                lifecycle.append('expect')
+            def finish_runner():
+                self.assertEqual(lifecycle, ['expect', 'run'])
+                lifecycle.append('finish')
             yield SimpleNamespace(phase=lambda _phase: None, mode='headless',
-                                  observations=ExecutionObservations(lambda: True, steps.append))
+                                  observations=ExecutionObservations(lambda: True, steps.append),
+                                  expect_runner=expect_runner, finish_runner=finish_runner)
 
         async def run_node(_binary, _runner, scratch, _timeout, encoded, environment):
+            self.assertEqual(runner_lifecycles[-1], ['expect'])
+            runner_lifecycles[-1].append('run')
             self.assertNotIn(scratch, scratches)
             scratches.append(scratch)
             self.assertNotIn('AWS_ACCESS_KEY_ID', environment)
@@ -142,6 +154,7 @@ class StoryGeometryObjectTransportTests(unittest.IsolatedAsyncioTestCase):
                 'name': 'lwc/test/test.js', 'mediaType': 'application/octet-stream', 'base64': 'Y29kZQ=='}]})
 
         def publish_output(*_args, **_kwargs):
+            self.assertEqual(runner_lifecycles[-1], ['expect', 'run', 'finish'])
             self.assertEqual([client.objects[key] for key in object_keys], values)
             self.assertTrue(verify.called)
 
@@ -161,6 +174,7 @@ class StoryGeometryObjectTransportTests(unittest.IsolatedAsyncioTestCase):
                                      analysis=parsed.checkpoint, workflowId='fixture-workflow')
             self.assertEqual((await _execute(ExecutionRequest.model_validate(generate))).status, 'COMPLETED')
             self.assertEqual(runner.await_count, 2)
+            self.assertEqual(runner_lifecycles, [['expect', 'run', 'finish']] * 2)
             successful_steps = [{name: [step['state'] for step in events if step['step'] == name]
                                  for name in {step['step'] for step in events}} for events in executions]
             self.assertEqual(successful_steps, [
@@ -179,6 +193,7 @@ class StoryGeometryObjectTransportTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(error.exception.status_code, 502)
                 self.assertEqual(error.exception.detail['code'], 'SOURCE_ACQUISITION_ARTIFACT_UNAVAILABLE')
                 self.assertEqual(runner.await_count, 2)
+                self.assertEqual(runner_lifecycles[-1], [])
                 self.assertEqual(executions[-1][-1]['step'], 'restore-analysis')
                 self.assertEqual(executions[-1][-1]['state'], 'failed')
                 client.objects[key] = values[object_keys.index(key)]

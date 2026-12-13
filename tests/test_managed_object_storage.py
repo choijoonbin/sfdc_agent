@@ -278,14 +278,23 @@ class ManagedObjectStorageTests(unittest.IsolatedAsyncioTestCase):
             "designManifestSha256": digest(self.release_manifest), "promptReleaseId": "prompts-v1", "archive": vars(self.archive)})
         runner = self.root / "runner.mjs"
         runner.write_text("// synthetic runner")
-        verified, observed = [], []
+        verified, observed, runner_lifecycle = [], [], []
+        def expect_runner():
+            self.assertEqual(runner_lifecycle, [])
+            runner_lifecycle.append("expect")
+        def finish_runner():
+            self.assertEqual(runner_lifecycle, ["expect", "run"])
+            runner_lifecycle.append("finish")
         @contextmanager
         def prompts(bundle):
             yield []
         @asynccontextmanager
         async def progress(*args):
-            yield SimpleNamespace(provider_error=None, phase=lambda phase: None)
+            yield SimpleNamespace(provider_error=None, phase=lambda phase: None,
+                                  expect_runner=expect_runner, finish_runner=finish_runner)
         async def process(binary, runner, scratch, timeout, request, environment):
+            self.assertEqual(runner_lifecycle, ["expect"])
+            runner_lifecycle.append("run")
             directory = Path(environment["SFDC_ANALYSIS_OUTPUT"])
             view = b'{}'
             (directory / "public-view.json").write_bytes(view)
@@ -295,6 +304,7 @@ class ManagedObjectStorageTests(unittest.IsolatedAsyncioTestCase):
             return encoded({"status": "REVIEW_REQUIRED", "title": "synthetic", "artifacts": [], "summary": {"title": "synthetic"},
                 "checkpoint": {"id": "synthetic"}, "analysisView": {"protocolVersion": 1, "manifestSha256": digest(manifest)}})
         def verify(*args):
+            self.assertEqual(runner_lifecycle, ["expect", "run", "finish"])
             self.assertFalse(self.client.writes)
             verified.append(True)
         with patch("sfdc_agent.managed_execution.ManagedObjectStorage.configured", return_value=self.storage), \
@@ -306,6 +316,7 @@ class ManagedObjectStorageTests(unittest.IsolatedAsyncioTestCase):
                 patch("sfdc_agent.managed_execution.verify_analysis_output", verify):
             self.assertEqual((await _execute(payload)).status, "REVIEW_REQUIRED")
         self.assertEqual(verified, [True])
+        self.assertEqual(runner_lifecycle, ["expect", "run", "finish"])
         self.assertEqual(self.client.writes[-1], self.storage.object_key("release-ingress", f"analysis/{payload.jobId}/1/manifest.json"))
         self.assertFalse(observed[0].exists())
 
