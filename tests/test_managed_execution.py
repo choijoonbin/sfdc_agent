@@ -506,6 +506,42 @@ class ManagedExecutionTests(unittest.IsolatedAsyncioTestCase):
         worker.assert_not_called()
         self.assertFalse((Path(self.directory) / 'ingress/analysis').exists())
 
+    async def test_only_active_local_analysis_can_contact_a_fresh_interpreter(self):
+        key = 'local' + uuid4().hex
+        payload = {**EXECUTION, 'kind':'STORY', 'sourceAcquisition':'LOCAL_FILE',
+                   'sourceReference': f'figma-local://{key}/source?page-id=1-2&node-id=1-3',
+                   'archive':{**EXECUTION['executionScope'], 'fileKey':key, 'sha256':'a' * 64}}
+        caps = Path(self.directory) / 'nextbss/engine/managed-runtime-capabilities.json'
+        caps.write_text(json.dumps({'schemaVersion':1, 'generationFamilies':[], 'screenPromptContextEncodingVersion':2,
+                                    'sourceAcquisitionVersion':1, 'sourceAcquisitions':['LOCAL_FILE']}))
+        source = ANALYSIS_SCRIPT.replace("new URL(request.sourceReference).pathname.split('/')[2]",
+            "request.archive?.fileKey ?? new URL(request.sourceReference).pathname.split('/')[2], archiveSha256:request.archive?.sha256")
+        probe = """const env = process.env;
+if (env.SFDC_PROCESS_AI_HOME || env.SFDC_PROCESS_AI_CLI || env.SFDC_PROCESS_AI_ENABLED || env.OPENAI_API_KEY) process.exit(1);
+const live = env.SFDC_PROCESS_AI_URL !== undefined;
+if (live) {
+  if (!env.SFDC_PROCESS_AI_URL.startsWith('http://127.0.0.1:') || !(Number(env.SFDC_PROCESS_AI_DEADLINE_MS) > Date.now())) process.exit(1);
+  const res=await fetch(env.SFDC_PROCESS_AI_URL, {method:'POST', headers:{'Content-Type':'application/json',
+      Authorization:'Bearer '+env.SFDC_PROCESS_AI_TOKEN}, body:'{}'});
+  if(res.status !== 400 || (await res.json()).code !== 'PROCESS_AI_INVALID_REQUEST') process.exit(1);
+} else if (env.SFDC_PROCESS_AI_TOKEN || env.SFDC_PROCESS_AI_DEADLINE_MS) process.exit(1);
+"""
+        self.write_runner(probe + source.replace('const checkpoint = {', 'const checkpoint = {live,'))
+        with patch.dict(os.environ, {'SFDC_PROCESS_AI_ENABLED':'1', 'SFDC_PROCESS_AI_HOME':'private',
+                                     'SFDC_PROCESS_AI_CLI':'private', 'SFDC_PROCESS_AI_TOKEN':'ambient',
+                                     'SFDC_PROCESS_AI_URL':'ambient', 'OPENAI_API_KEY':'private'}):
+            for request, enabled, expected in ((payload, '1', True), (payload, '0', False), (EXECUTION, '1', False)):
+                with self.subTest(enabled=enabled, expected=expected):
+                    os.environ['SFDC_PROCESS_AI_ENABLED'] = enabled
+                    status, result, _ = await self.request(request)
+                    self.assertEqual(status, 200, result.get('code'))
+                    self.assertIs(result['checkpoint']['live'], expected)
+                    self.assertFalse('SFDC_PROCESS_AI_' in json.dumps(result), '응답에 분석 전용 환경 설정이 포함됨')
+            self.write_runner(probe + GENERATION_SCRIPT.replace('summary: { workflow:', 'summary: { live, workflow:'))
+            status, result, _ = await self.request(GENERATION)
+            self.assertEqual(status, 200)
+            self.assertFalse(result['summary']['live'])
+
     async def test_only_story_analysis_gets_trusted_effective_deadline_in_worker_environment(self):
         started = int(time()) + .125
         ambient = {"SFDC_STORY_ANALYSIS_DEADLINE_MS": "0"}

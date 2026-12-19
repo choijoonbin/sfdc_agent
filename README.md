@@ -30,6 +30,20 @@ curl -fsS http://127.0.0.1:8766/health
 
 통합 실행기가 소유한 Agent는 BACK의 `live-development.py stop-agent`로 먼저 종료합니다. 직접 시작한 Agent는 해당 터미널의 `Ctrl+C`로 종료합니다. 포트가 사용 중이면 다른 포트로 우회하지 않습니다. Python 소스 변경은 자동 재로딩합니다. 자세한 시작·중지·로그·복구 절차는 [BACK 로컬 개발 안내](../SFDC_BACK/docs/local-live-development.md)를 따릅니다.
 
+### Main의 로컬 NOVA 기획서 해석
+
+Main을 시작하면 로컬 파일에서 새로 요청한 NOVA Screen·Story 원본 분석에 Codex CLI를 사용할 수 있습니다. 실제 호출 시 엔진이 추출한 기획서 문구와 화면 구조가 운영자의 Codex 계정으로 모델에 전송되고 사용량이 발생합니다. 요청을 보내기 전에 해당 내용을 전송할 수 있는지 확인하세요. 외부 모델 호출을 원하지 않으면 Agent 시작 전에 `SFDC_PROCESS_AI_ENABLED=0`으로 설정하세요. 설정 변경은 Agent를 다시 시작한 뒤 적용됩니다. URL 원본·원격 저장소·서버 모드·생성 요청·KIRO에는 이 연결이 제공되지 않습니다.
+
+Main 실행기는 운영자 계정으로 실행할 수 있는 `codex`와 운영자 홈의 `.codex` 경로를 Agent에만 설정합니다. CLI 설치 및 로그인은 운영자 터미널의 `codex --version`과 `codex login status`로 확인할 수 있습니다. 인증 디렉터리(`.codex`)나 실행 파일에 그룹 또는 다른 사용자 쓰기 권한이 있으면 연결을 거부합니다. 프로그램과 인증 경로는 화면·실행 API·Node에서 지정할 수 없습니다.
+
+Agent는 분석 한 건 동안만 로컬 루프백 서버를 열고 워커에 분석마다 새로 발급한 토큰과 마감 시각을 전달합니다. 토큰은 해당 작업의 요청에만 사용합니다. 워커는 승인된 JSON 스키마 다섯 개만 사용할 수 있습니다. 요청당 최대 512 KiB, 응답당 최대 4 MiB, 동시 3개, 재시도 포함 최대 36회이며 개별 호출은 180초와 남은 작업 시간 중 짧은 쪽을 따릅니다. 도구 사용이나 유효하지 않은 응답이 감지되면 결과를 거부합니다. 활성 경로에서 호출이 실패하면 저장된 모델 응답으로 대체하지 않습니다. 로컬 공통 원본은 Main의 비공개 `.live-development/process-profile`에서 릴리스 해시가 일치하는 파일만 사용합니다.
+
+로컬 분석 환경과 임시 모델 연결의 회귀 시험은 Agent 저장소 루트에서 실행합니다. 아래 명령은 임시 환경에서 연결 정책을 확인합니다. 실제 모델 호출과 운영 자료 변경은 없습니다.
+
+```sh
+PYTHONPATH=src python3 -m unittest discover -s tests -p 'test_local_process*.py'
+```
+
 ## 문서
 
 | 목적 | 문서 |
@@ -52,6 +66,7 @@ curl -fsS http://127.0.0.1:8766/health
 | --- | --- |
 | HTTP·모드·서비스 인증 | `api.py`, `service_mode.py`, `managed_http.py` |
 | Main 실행·진행·취소·프로세스 수명 | `managed_execution.py`, `managed_execution_progress.py`, `managed_runtime.py` |
+| 로컬 NOVA 원본 분석 및 실행 중 임시 모델 연결 | `local_process_ai.py`, `managed_execution.py` |
 | Kiro 세션·격리 실행·이미지 | `kiro_gateway.py`, `kiro_headless.py`, `kiro_processes.py`, `image_input.py`, `kiro_image_transport.py`, `kiro_image_guard.py` |
 | 원본·범위·저장 분석·파일 | `managed_figma_scope.py`, `managed_figma_connections.py`, `managed_figma_mcp.py`, `managed_source_reference.py`, `screen_analysis_contract.py`, `managed_analysis_output.py`, `managed_object_storage.py` |
 | 모델용 원본 표현·독립 복원 검증 | `kiro_screen_projection.py`, `kiro_screen_projection.mjs`, `screen_prompt_context.py` |

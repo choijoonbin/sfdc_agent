@@ -15,6 +15,7 @@ from fastapi.responses import JSONResponse
 from .execution_diagnostics import WorkerExecutionFailure, safe_diagnostic
 
 from .managed_prompts import execution_prompts, runner_token
+from .local_process_ai import interpreter
 from .managed_execution_progress import execution_mode, execution_progress
 from .managed_figma_connections import FigmaConnectionProof, arguments as figma_arguments
 from .managed_figma_scope import remote_figma_environment, require_figma_scope
@@ -169,6 +170,36 @@ def _requires_remote_figma(payload: ExecutionRequest) -> bool:
             and (payload.sourceAcquisition in {'REST_FIRST','REST_ONLY'} or not payload.archive))
 
 
+def _local_analysis(payload: ExecutionRequest, storage: ManagedObjectStorage | None) -> bool:
+    return (storage is None and os.environ.get('SFDC_STORAGE_PROVIDER', 'local') == 'local'
+            and os.environ.get('SFDC_AGENT_SERVER_MODE') != '1'
+            and payload.operation == 'ANALYZE' and payload.engine == 'NOVA'
+            and payload.kind in ('SCREEN', 'STORY') and payload.sourceAcquisition == 'LOCAL_FILE'
+            and payload.inputMode == 'SOURCE' and payload.archive is not None
+            and urlsplit(payload.sourceReference).scheme == 'figma-local')
+
+
+def _local_process_environment(payload: ExecutionRequest, storage: ManagedObjectStorage | None) -> dict[str, str]:
+    """Read the local operator setting only for an explicit archive analysis.
+
+    A generation job consumes its sealed checkpoint. Do not reopen a mutable
+    profile or expose a host path to other workers, remote requests or S3.
+    """
+    if not _local_analysis(payload, storage):
+        return {}
+    key = 'SFDC_PROCESS_PROFILE_ROOT'
+    configured = os.environ.get(key)
+    if not configured:
+        return {}
+    root = Path(configured)
+    try:
+        if not root.is_absolute() or root.resolve(strict=True) != root or not root.is_dir():
+            raise ValueError
+    except (OSError, RuntimeError, ValueError):
+        raise HTTPException(503, 'EXECUTION_PROCESS_PROFILE_ROOT_INVALID') from None
+    return {key: str(root)}
+
+
 async def _execute(payload: ExecutionRequest) -> ExecutionResult:
     provider_environment = remote_figma_environment(payload.executionScope, **figma_arguments(payload, "EXECUTION")) if _requires_remote_figma(payload) else {}
     binary, runner, physical = _runner_configuration()
@@ -184,6 +215,7 @@ async def _execute(payload: ExecutionRequest) -> ExecutionResult:
                 encoded = _encode_json(payload.model_dump(mode="json", exclude_none=True, exclude={"figmaConnection"}))
                 async with execution_progress(payload, runner_token(), timeout) as context:
                     environment = dict(provider_environment)
+                    environment.update(_local_process_environment(payload, storage))
                     if storage:
                         private_sources = Path(scratch).resolve(strict=True) / 'screen-sources'
                         private_sources.mkdir(mode=0o700)
@@ -219,7 +251,10 @@ async def _execute(payload: ExecutionRequest) -> ExecutionResult:
                             environment['SFDC_STORY_ANALYSIS_DEADLINE_MS'] = str(int((started_at + timeout) * 1000))
                     context.expect_runner()
                     try:
-                        output = await _run_process(binary, runner, scratch, timeout, encoded, environment)
+                        local_ai = _local_analysis(payload, storage) and os.environ.get('SFDC_PROCESS_AI_ENABLED') == '1'
+                        async with interpreter(local_ai, started_at + timeout - min(4, timeout / 10)) as connection:
+                            environment.update(connection)
+                            output = await _run_process(binary, runner, scratch, timeout, encoded, environment)
                     finally:
                         context.finish_runner()
                     context.phase('validating')
