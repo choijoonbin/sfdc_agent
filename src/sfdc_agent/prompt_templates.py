@@ -28,13 +28,13 @@ def load_baseline_templates() -> dict[str, str]:
     return _baseline().copy()
 
 
-@lru_cache(maxsize=2)
+@lru_cache(maxsize=3)
 def _versioned(version: str) -> dict[str, str]:
     if version == 'v1':
         return _baseline()
-    if version != 'v2':
+    if version not in ('v2', 'v3'):
         raise ValueError('Unknown packaged prompt version.')
-    directory = files('sfdc_agent').joinpath('prompt_templates_v2')
+    directory = files('sfdc_agent').joinpath(f'prompt_templates_{version}')
     templates = {resource.name.removesuffix('.txt'): resource.read_bytes().decode('utf-8')
                  for resource in sorted(directory.iterdir(), key=lambda item: item.name)
                  if resource.name.endswith('.txt')}
