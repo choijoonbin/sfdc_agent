@@ -155,6 +155,19 @@ class InterpreterTests(IsolatedAsyncioTestCase):
             self.assertEqual(await self.post(env), (503, {'code':'PROCESS_AI_UNAVAILABLE'}))
             self.assertFalse((self.home / 'launched').exists())
 
+    async def test_the_candidate_choice_contract_takes_numbers_only(self):
+        # The same contract as ANSWER_SCHEMA in the UI engine/understand/choose.mjs.
+        schema = object_schema(answers=dict(type='array', items=object_schema(question=integer, choice=integer)))
+        self.assertIn(ai.digest(encode_json(schema)), ai.SCHEMAS)
+        self.assertTrue(ai._matches({'answers': [{'question': 1, 'choice': -1}]}, schema))
+        for answer in ({'question': 1, 'choice': 'a name'}, {'question': 1}, {'question': 1, 'choice': 0, 'code': 'x'}):
+            with self.subTest(answer=answer):
+                self.assertFalse(ai._matches({'answers': [answer]}, schema))
+        # An added field is another contract, and is not accepted.
+        wider = object_schema(answers=dict(type='array', items=object_schema(question=integer, choice=integer, why=dict(type='string'))))
+        async with ai.interpreter(True, time.time()+30) as env:
+            self.assertEqual(await self.post(env, body=encode_json({'input': PROMPT, 'schema': wider})), (422, {'code': 'PROCESS_AI_SCHEMA_DENIED'}))
+
     async def test_response_schema_integrity_tool_and_size_limits(self):
         async with ai.interpreter(True, time.time()+30) as env:
             for mode, code in [('tool','TOOL_REJECTED'), ('wrong','INVALID_OUTPUT'), ('conflict','INVALID_OUTPUT'),
