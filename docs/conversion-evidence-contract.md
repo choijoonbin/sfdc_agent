@@ -70,6 +70,18 @@ Main Agent는 `SFDC_AGENT_MANAGED_ONLY=1`로 실행합니다. HTTP 경로는 `/h
 
 `SFDC_MANAGED_EXECUTION_TIMEOUT_SECONDS`는 Spring과 Agent의 공통 물리 상한입니다. 기본 540초, 범위 1–900초이며 Spring이 테넌트 정책과 적용한 절대 마감을 각 시도에 고정합니다. 작업 취소는 소유한 자식 프로세스 종료·전송 중지·슬롯 반환을 확인한 뒤 응답합니다. 기한·출력·경로·hash·범위 검증 실패를 성공으로 바꾸지 않습니다. 공개 실패 진단은 `execution_diagnostics_policy.json`의 제한된 계약을 따릅니다.
 
+### Story 계약 2판
+
+Spring이 스위치를 켠 작업에만 아래 필드를 보냅니다. 없으면(`null` 포함) 지금까지의 Story 방식으로 실행합니다.
+
+| 필드 | 쓰는 작업 | 규칙 |
+| --- | --- | --- |
+| `storyContractVersion` | `STORY` `ANALYZE`, `NOVA`, 등록한 `.fig` | 값은 `2`뿐입니다. |
+| `storyForm` | 위와 같음 | 양식을 알아보지 못한 기획서에서 사람이 고른 `screen`과 `notes` 레이어 ID입니다. |
+| `storyReview` | `STORY` `GENERATE`, `NOVA` | 검토 결정 기록입니다. `workflowId`가 작업과 같고 256KB 이하여야 합니다. |
+
+Agent는 검토 기록의 글을 다듬지 않고 그대로 넘깁니다. 내용 검사는 Node 엔진의 `story-review-contract.mjs` 한 곳에서 합니다. 엔진의 `managed-runtime-capabilities.json`에 `storyContractVersions: 2`가 없으면 작업을 시작하지 않고 `RELEASE_RUNTIME_INCOMPATIBLE`로 거절합니다. 이전 엔진은 모르는 필드를 말없이 버리기 때문입니다.
+
 ## 모델 공급자와 이미지
 
 `provider_capabilities.py`는 구현된 입력·출력 기능을 선언하고 `providerReceipt`를 만듭니다. 영수증에는 설정 모델·공급자가 실제 보고한 모델·기능 flag·선택 정책을 구분합니다. Kiro는 실행 CLI의 byte hash와 basename을 기록하며 로컬 절대경로·자격 증명은 넣지 않습니다. CLI나 모델 버전이 보고되지 않으면 unreported로 남기고 대체 모델을 자동 선택하지 않습니다. Main Screen·Story는 Kiro session 경로를 사용하고 파일럿·프롬프트 평가·번역의 텍스트 공급자는 `ModelProvider.complete()`에 연결합니다.

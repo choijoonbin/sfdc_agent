@@ -142,6 +142,26 @@
     "SOURCE_ACQUISITION_SCOPE_CHANGED": "source-preparation",
     "SOURCE_ACQUISITION_SELECTION_INVALID": "source-preparation",
     "SOURCE_ACQUISITION_VERIFIER_REQUIRED": "source-preparation",
-    "SOURCE_PUBLIC_CONTROL_STATE_IDENTITY_INVALID": "generation"
+    "SOURCE_PUBLIC_CONTROL_STATE_IDENTITY_INVALID": "generation",
+    "STORY_CONTRACT_UNSUPPORTED": "runtime",
+    "STORY_LOCAL_FILE_REQUIRED": "source-preparation",
+    "STORY_ENGINE_UNSUPPORTED": "source-preparation",
+    "STORY_REFERENCE_REQUIRED": "source-preparation",
+    "STORY_SOURCE_CHANGED": "source-preparation",
+    "LOCAL_FIG_NODE_MISSING": "source-preparation",
+    "LOCAL_FIG_TOO_LARGE": "source-preparation",
+    "SOURCE_DOCUMENT_INVALID": "source-preparation",
+    "SOURCE_DOCUMENT_TOO_LARGE": "source-preparation",
+    "FORM_DESIGNATION_INVALID": "analysis",
+    "STORY_ANALYSIS_FAILED": "analysis",
+    "STORY_ANALYSIS_INTERRUPTED": "operation",
+    "STORY_ANALYSIS_TIMEOUT": "operation",
+    "STORY_ANALYSIS_STANDARD_CHANGED": "runtime",
+    "WORKFLOW_REQUIRED": "generation",
+    "STORY_WORKFLOW_UNAVAILABLE": "generation",
+    "STORY_REVIEW_REQUIRED": "generation",
+    "STORY_REVIEW_INVALID": "generation",
+    "STORY_REVIEW_CHANGED": "generation",
+    "EXECUTION_QUALITY_INVALID": "output-validation"
   }
 }
