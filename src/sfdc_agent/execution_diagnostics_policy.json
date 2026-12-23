@@ -156,6 +156,7 @@
     "STORY_ANALYSIS_FAILED": "analysis",
     "STORY_ANALYSIS_INTERRUPTED": "operation",
     "STORY_ANALYSIS_TIMEOUT": "operation",
+    "STORY_ANALYSIS_TOO_LARGE": "analysis",
     "STORY_ANALYSIS_STANDARD_CHANGED": "runtime",
     "WORKFLOW_REQUIRED": "generation",
     "STORY_WORKFLOW_UNAVAILABLE": "generation",
