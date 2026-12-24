@@ -9,8 +9,8 @@ import signal
 import subprocess
 
 
-# Consecutive samples a running CLI may miss before its tree counts as unobserved.
-_MISSED_SAMPLE_LIMIT = 3
+# Consecutive missing snapshots after which a process tree counts as unobserved.
+_MISSED_SNAPSHOT_LIMIT = 3
 logger = logging.getLogger(__name__)
 
 
@@ -105,22 +105,31 @@ class OwnedProcesses:
 
         A busy machine can delay one `ps` past its limit. That only widens the gap
         to the next sample, so it must not discard the run; an unbroken series does.
-        Cleanup never uses this: quiesce() needs every one of its observations.
+        Cleanup never uses this: it may repeat an observation but not go without it.
         """
         try:
             await self.observe()
         except ProcessMetadataUnavailable:
             self.missed += 1
-            if self.missed >= _MISSED_SAMPLE_LIMIT:
+            if self.missed >= _MISSED_SNAPSHOT_LIMIT:
                 raise
-            logger.warning("Kiro process sample missed (%d of %d); run continues", self.missed, _MISSED_SAMPLE_LIMIT)
+            logger.warning("Kiro process sample missed (%d of %d); run continues", self.missed, _MISSED_SNAPSHOT_LIMIT)
         else:
             self.missed = 0
+
+    async def _confirm(self):
+        """Observe for cleanup: ask a late `ps` again, never go on without its answer."""
+        for _ in range(_MISSED_SNAPSHOT_LIMIT - 1):
+            try:
+                return await self.observe()
+            except ProcessMetadataUnavailable:
+                await asyncio.sleep(0.1)
+        return await self.observe()
 
     async def quiesce(self):
         # The CLI may exit successfully while its detached support node is still
         # flushing session files. Signal only this exact run, on every outcome.
-        rows = await self.observe()
+        rows = await self._confirm()
         for action, grace in ((signal.SIGTERM, 0.4), (signal.SIGKILL, 1.0)):
             for row in sorted(rows, key=lambda value: value.pid == self.leader):
                 try:
@@ -130,11 +139,11 @@ class OwnedProcesses:
             deadline = asyncio.get_running_loop().time() + grace
             while rows and asyncio.get_running_loop().time() < deadline:
                 await asyncio.sleep(0.03)
-                rows = await self.observe()
+                rows = await self._confirm()
             if not rows:
                 # One more observation catches a final support-process spawn.
                 await asyncio.sleep(0.03)
-                rows = await self.observe()
+                rows = await self._confirm()
                 if not rows:
                     return
         raise ProcessCleanupError("KIRO_OWNED_PROCESS_STILL_RUNNING")

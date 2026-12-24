@@ -120,6 +120,32 @@ class HeadlessLifecycleTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await session.close()
 
+    async def test_late_cleanup_observations_keep_the_answer_and_still_stop_the_detached_writer(self):
+        directory = self.fake_cli()
+        original = kiro_headless.OwnedProcesses.quiesce
+        late = missed = 0
+        async def slow_quiesce(owned):
+            nonlocal late
+            late = 2 if (directory / 'parent-pid').exists() else 0
+            return await original(owned)
+        def snapshot():
+            nonlocal late, missed
+            if late:
+                late, missed = late - 1, missed + 1
+                raise subprocess.TimeoutExpired('/bin/ps', 1)
+            return _snapshot()
+        session = HeadlessKiroSession(KEY)
+        try:
+            with patch('sfdc_agent.kiro_headless.OwnedProcesses.quiesce', slow_quiesce), patch(
+                    'sfdc_agent.kiro_processes._snapshot', snapshot):
+                result = await session.call('prompt', {'text': 'synthetic fixture'}, timeout=10)
+            self.assertEqual(result['text'], ANSWER)
+            self.assertEqual(missed, 4, 'Both cleanup passes of the model command start with two late snapshots')
+            self.assert_not_running((directory / 'child-pid').read_text())
+            self.assertFalse(Path((directory / 'workspace').read_text()).exists())
+        finally:
+            await session.close()
+
     async def test_unbroken_late_process_samples_stop_the_run_without_publishing_an_answer(self):
         directory = self.fake_cli(hang=True, child_on_identity=True)
         missed = self.late_snapshots(directory, late=1000)
@@ -128,7 +154,7 @@ class HeadlessLifecycleTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(SessionError) as failed:
                 await session.call('prompt', {'text': 'synthetic fixture'}, timeout=10)
             self.assertEqual(failed.exception.code, 'KIRO_PROCESS_CLEANUP_FAILED')
-            self.assertEqual(len(missed), 4, 'Three samples, then one strict cleanup observation')
+            self.assertEqual(len(missed), 6, 'Three samples, then three tries of one cleanup observation')
             self.assert_not_running((directory / 'parent-pid').read_text())
             home = Path((directory / 'workspace').read_text())
             self.assertTrue(home.exists(), 'Unproven live ownership must not start deleting its workspace')

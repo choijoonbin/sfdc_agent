@@ -1,6 +1,8 @@
 import asyncio
+import itertools
 import os
 from pathlib import Path
+import signal
 import subprocess
 import tempfile
 from types import SimpleNamespace
@@ -43,14 +45,26 @@ class ProcessObservationTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(ProcessCleanupError, 'KIRO_PROCESS_IDENTITY_CHANGED'):
             await owned.sample()
 
-    async def test_cleanup_requires_every_observation_including_the_final_one(self):
-        for failure in (LATE, FAILED):
-            for snapshots in ([failure, [], []], [[], failure, []]):
-                with self.subTest(failure=type(failure).__name__, first=snapshots[0] is failure):
-                    owned = self.owned(*snapshots, returncode=0)
-                    with self.assertRaisesRegex(ProcessCleanupError, 'KIRO_PROCESS_METADATA_UNAVAILABLE'):
-                        await owned.quiesce()
-                    self.assertEqual(self.snapshot.call_count, snapshots.index(failure) + 1, 'Cleanup must not retry past a gap')
+    async def test_cleanup_repeats_a_missed_observation_until_it_is_answered(self):
+        owned = self.owned(LATE, FAILED, [], LATE, LATE, [], returncode=0)
+        await owned.quiesce()
+        self.assertEqual(self.snapshot.call_count, 6, 'Both required observations must be answered')
+
+    async def test_cleanup_fails_closed_when_any_observation_stays_unanswered(self):
+        for answered in ([], [[]]):
+            with self.subTest(answered=len(answered)):
+                owned = self.owned(*answered, LATE, FAILED, LATE, [], [], returncode=0)
+                with self.assertRaisesRegex(ProcessCleanupError, 'KIRO_PROCESS_METADATA_UNAVAILABLE'):
+                    await owned.quiesce()
+                self.assertEqual(self.snapshot.call_count, len(answered) + 3)
+
+    async def test_late_cleanup_observation_cannot_hide_a_surviving_process(self):
+        owned = self.owned()
+        self.snapshot.side_effect = itertools.chain([LATE], itertools.repeat([row()]))
+        with patch('sfdc_agent.kiro_processes.os.kill') as kill:
+            with self.assertRaisesRegex(ProcessCleanupError, 'KIRO_OWNED_PROCESS_STILL_RUNNING'):
+                await owned.quiesce()
+        self.assertEqual([call.args for call in kill.call_args_list], [(LEADER, signal.SIGTERM), (LEADER, signal.SIGKILL)])
 
     async def test_quiet_mcp_reader_survives_one_late_sample(self):
         reader = KiroMcpReader(home=self.root, work=self.root / 'work', server='figma_fixture', file_key='FixtureFile',
