@@ -55,7 +55,7 @@ class SessionFixture:
 
 class ScreenPromptGatewayTests(unittest.IsolatedAsyncioTestCase):
     async def test_worker_capability_matches_decoder_support_and_rejects_other_versions(self):
-        payload = SimpleNamespace(componentLibrary=None, sourceAcquisition=None, engine='KIRO', kind='SCREEN',
+        payload = SimpleNamespace(componentLibrary=None, sourceAcquisition=None, storyContractVersion=None, storyReview=None, engine='KIRO', kind='SCREEN',
             _screen_contract=None)
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -136,7 +136,7 @@ class ScreenPromptGatewayTests(unittest.IsolatedAsyncioTestCase):
 
 class ScreenPromptCapabilityTests(unittest.TestCase):
     def test_ai_screen_rejects_mixed_worker_versions_including_legacy_requests(self):
-        payload = SimpleNamespace(kind='SCREEN', engine='KIRO', componentLibrary=None,
+        payload = SimpleNamespace(kind='SCREEN', engine='KIRO', storyContractVersion=None, storyReview=None, componentLibrary=None,
                                   sourceAcquisition=None, _screen_contract=None)
         with tempfile.TemporaryDirectory() as directory, patch(
                 'sfdc_agent.managed_execution.engine_root', return_value=Path(directory)):
@@ -154,7 +154,7 @@ class ScreenPromptCapabilityTests(unittest.TestCase):
             _check_component_library_configuration(payload)
             path.unlink()
             for kind, engine in [('SCREEN', 'NOVA'), ('STORY', 'KIRO')]:
-                _check_component_library_configuration(SimpleNamespace(kind=kind, engine=engine,
+                _check_component_library_configuration(SimpleNamespace(kind=kind, engine=engine, storyContractVersion=None, storyReview=None,
                     componentLibrary=None, sourceAcquisition=None, _screen_contract=None))
 
 

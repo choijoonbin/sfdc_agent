@@ -37,7 +37,8 @@ FLAGS = ['exec', '--skip-git-repo-check', '--ephemeral', '--ignore-user-config',
 HOST_FLAGS = ['--disable', 'shell_tool', '--disable', 'unified_exec', '--disable', 'apps',
               '--disable', 'plugins', '--disable', 'hooks', '--disable', 'multi_agent',
               '-c', 'web_search="disabled"']
-# Only the five typed contracts in the packaged process engine. No open schema,
+# Only the six typed contracts in the packaged engine. The last one answers which
+# of the listed candidates a sentence means (engine/understand/choose.mjs). No open schema,
 # external references, file names, model choice or arbitrary commands from HTTP.
 SCHEMAS = frozenset((
     '72b66814ba92b7d818828860fa32ccc00a96323d0fdfba7a4736fb4095cc366c',
@@ -45,6 +46,7 @@ SCHEMAS = frozenset((
     '1d78eda6ac324e0e3917b2256bce5c4527098236828b7ac8d5cb7acedc23f8d8',
     'cd3d1f2eb266355dfa7196cedc8b7c5a00a6585b83a485509efb7e129e155b45',
     'df18a46c58784ac9bf025d21a7240d70bebb80cbdfd79169598689df3ffc6529',
+    '43e858814bca9f6f6872994387dbc16440bdee40d5e292eba8a828da20b00588',
 ))
 
 

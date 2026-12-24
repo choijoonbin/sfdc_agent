@@ -6,6 +6,7 @@ from collections.abc import Mapping
 from hashlib import sha256
 from typing import Any
 
+from .application_rules import STORY_RULES, application_rules
 from .prompt_run_values import record_prompt_arguments
 from .prompt_templates import PromptTemplate
 from .strict_json import loads as strict_loads
@@ -56,19 +57,23 @@ def _compact_json(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
 
 
+def _application_rules(fields: dict[str, Any]) -> str:
+    return application_rules(_object_field(fields, "evidence"), STORY_RULES,
+                             label="the top level of the evidence object", carried=True)
+
+
 def build_story_task(operation: str, fields: dict[str, Any], *, templates: Mapping[str, str] | None = None,
                      story_metadata: dict[str, Any] | None = None) -> str:
     """Build the prompt, keeping serialized source evidence byte-for-byte intact."""
     if operation == "story.classification" and set(fields) == {"evidence"}:
-        _object_field(fields, "evidence")
-        return PromptTemplate(operation, templates).render(evidence=fields["evidence"])
+        return _application_rules(fields) + PromptTemplate(operation, templates).render(evidence=fields["evidence"])
     if operation == "story.analysis" and set(fields) == {"evidence", "categories", "maxFacts"}:
-        _object_field(fields, "evidence")
+        rules = _application_rules(fields)
         _object_field(fields, "categories")
         max_facts = fields["maxFacts"]
         if type(max_facts) is not int or not 1 <= max_facts <= 100:
             raise ValueError("Invalid Story fact limit")
-        return PromptTemplate(operation, templates).render(
+        return rules + PromptTemplate(operation, templates).render(
             evidence=fields["evidence"], categories=fields["categories"], max_facts=str(max_facts),
         )
     if operation == "story.generate" and set(fields) in ({"input"}, {"input", "diagnostic"}):

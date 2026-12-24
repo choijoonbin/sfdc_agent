@@ -70,6 +70,18 @@ Main Agent는 `SFDC_AGENT_MANAGED_ONLY=1`로 실행합니다. HTTP 경로는 `/h
 
 `SFDC_MANAGED_EXECUTION_TIMEOUT_SECONDS`는 Spring과 Agent의 공통 물리 상한입니다. 기본 540초, 범위 1–900초이며 Spring이 테넌트 정책과 적용한 절대 마감을 각 시도에 고정합니다. 작업 취소는 소유한 자식 프로세스 종료·전송 중지·슬롯 반환을 확인한 뒤 응답합니다. 기한·출력·경로·hash·범위 검증 실패를 성공으로 바꾸지 않습니다. 공개 실패 진단은 `execution_diagnostics_policy.json`의 제한된 계약을 따릅니다.
 
+### Story 계약 2판
+
+Spring이 스위치를 켠 작업에만 아래 필드를 보냅니다. 없으면(`null` 포함) 지금까지의 Story 방식으로 실행합니다.
+
+| 필드 | 쓰는 작업 | 규칙 |
+| --- | --- | --- |
+| `storyContractVersion` | `STORY` `ANALYZE`, `NOVA`, 등록한 `.fig` | 값은 `2`뿐입니다. |
+| `storyForm` | 위와 같음 | 양식을 알아보지 못한 기획서에서 사람이 고른 `screen`과 `notes` 레이어 ID입니다. |
+| `storyReview` | `STORY` `GENERATE`, `NOVA` | 검토 결정 기록입니다. `workflowId`가 작업과 같고 256KB 이하여야 합니다. |
+
+Agent는 검토 기록의 글을 다듬지 않고 그대로 넘깁니다. 내용 검사는 Node 엔진의 `story-review-contract.mjs` 한 곳에서 합니다. 엔진의 `managed-runtime-capabilities.json`에 `storyContractVersions: 2`가 없으면 작업을 시작하지 않고 `RELEASE_RUNTIME_INCOMPATIBLE`로 거절합니다. 이전 엔진은 모르는 필드를 말없이 버리기 때문입니다.
+
 ## 모델 공급자와 이미지
 
 `provider_capabilities.py`는 구현된 입력·출력 기능을 선언하고 `providerReceipt`를 만듭니다. 영수증에는 설정 모델·공급자가 실제 보고한 모델·기능 flag·선택 정책을 구분합니다. Kiro는 실행 CLI의 byte hash와 basename을 기록하며 로컬 절대경로·자격 증명은 넣지 않습니다. CLI나 모델 버전이 보고되지 않으면 unreported로 남기고 대체 모델을 자동 선택하지 않습니다. Main Screen·Story는 Kiro session 경로를 사용하고 파일럿·프롬프트 평가·번역의 텍스트 공급자는 `ModelProvider.complete()`에 연결합니다.
@@ -84,7 +96,9 @@ PNG가 없는 분석은 텍스트 경로와 기준 이미지 미확보 표시를
 
 Main의 프롬프트 초안·불변 릴리스·활성 버전·권한은 Spring API와 PostgreSQL이 기준입니다. Agent는 실행마다 받은 릴리스·hash를 사용합니다. Kiro steering 파일에 두 번째 변환 규칙을 만들지 않습니다. 템플릿 구조 검증은 실제 변환 품질 검증과 구분합니다.
 
-`prompt_templates_v1/`의 NOVA Prompt v1.0.0과 `prompt_templates_v2/`의 v1.0.1은 불변 패키지입니다. 소스 배포·디렉터리명 변경으로 Main 활성 릴리스가 바뀌지 않습니다. BACK의 `scripts/publish_agent_prompt_bundle.py`가 전체 13개 template·변수 계약·hash를 검사해 새 릴리스로 게시·활성화합니다. 기존 분석·진행 작업은 이전 핀을 유지합니다.
+`prompt_templates_v1/`의 NOVA Prompt v1.0.0, `prompt_templates_v2/`의 v1.0.1, `prompt_templates_v3/`의 v1.0.2는 불변 패키지입니다. 문구를 바꿀 때는 새 폴더와 새 버전을 만들며, `tests/test_prompt_bundle_v3.py`가 v2·v3 파일의 hash와 특정 기획서에 맞춘 숫자·코드가 없는지를 검사합니다. 코드의 기본값은 v1이고, v1.0.2는 아직 게시·활성화하지 않았습니다. 소스 배포·디렉터리명 변경으로 Main 활성 릴리스가 바뀌지 않습니다. BACK의 `scripts/publish_agent_prompt_bundle.py`가 전체 13개 template·변수 계약·hash를 검사해 새 릴리스로 게시·활성화합니다. 기존 분석·진행 작업은 이전 핀을 유지합니다.
+
+템플릿은 원본 자료 안의 글을 지시로 따르지 말라고 합니다. 그런데 출력 규칙·Sandbox 문법 제한·재시도 이유는 애플리케이션이 쓴 것인데도 같은 자료 안에 들어 있었습니다. `application_rules.py`가 모든 템플릿 버전의 앞에 "Rules from the application"을 붙여, 따라야 할 최상위 필드의 이름을 밝힙니다. MCP 경로처럼 원본 자료에 그 규칙이 없는 요청에는 규칙 전체를 넣습니다. 이 앞부분은 템플릿 릴리스가 아니라 Agent 배포로 바뀝니다.
 
 관리형 평가와 CLI `evaluate-prompt`의 Kiro 공급자는 `KIRO_API_KEY`로 격리된 도구 없는 headless 실행을 시작합니다. 평가 입력은 Spring의 본인·작업공간 권한으로 조회하고 민감값 가림·1시간 만료를 적용합니다.
 

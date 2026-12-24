@@ -6,6 +6,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, StrictBool, StrictInt, model_validator
 
+from .application_rules import SCREEN_ANALYSIS_RULES, SCREEN_GENERATION_RULES, application_rules
 from .prompt_templates import PromptTemplate
 from .component_library import ComponentLibrary
 from .nova_prompt_evidence import prompt_source_context
@@ -343,6 +344,12 @@ def build_screen_task(operation: str, fields: dict, *, templates: Mapping[str, s
         prepared_context.matches(target.sourceContext)
         target._prompt_context = prepared_context
     text = build_prompt(args, PromptTemplate(operation, templates))
+    if isinstance(target, GenerationFields):
+        # A remote request sends the recorded tool responses, not sourceContext.
+        text = application_rules(
+            target.sourceContext, SCREEN_ANALYSIS_RULES if operation == "screen.review-plan" else SCREEN_GENERATION_RULES,
+            label="the source context below", carried=target.local,
+        ) + text
     if analysis_metadata is not None and isinstance(target, GenerationFields):
         analysis_metadata.update(target._analysis_metadata)
     return text

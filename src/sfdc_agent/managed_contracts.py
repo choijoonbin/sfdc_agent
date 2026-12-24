@@ -1,6 +1,6 @@
 """Shared managed execution wire contracts, independent of route handlers."""
 
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 from urllib.parse import urlsplit
 from uuid import UUID
 
@@ -17,12 +17,21 @@ from .managed_figma_connections import FigmaConnectionProof
 from .source_table_state_contract import SourceTableStateBindings
 
 CHECKPOINT_BYTES = 3 * 1024 * 1024
+STORY_REVIEW_BYTES = 256 * 1024
 
 ReleasePin = Annotated[str, Field(min_length=1, max_length=160, pattern=r"^[a-zA-Z0-9][a-zA-Z0-9._-]*$")]
 SourceReference = Annotated[str, Field(min_length=1, max_length=2048, pattern=r"^[^\x00-\x1f\x7f]+$")]
 RegistryLabel = Annotated[str, Field(min_length=1, max_length=160, pattern=r"^[^\x00-\x1f\x7f]+$")]
 ManifestDigest = Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
 JsonObject = dict[str, JsonValue]
+NodeId = Annotated[str, Field(pattern=r"^\d+:\d+$", max_length=80)]
+
+
+class StoryForm(BaseModel):
+    """The two layers a reviewer pointed at, when the form of a plan was not recognised."""
+    model_config = ConfigDict(extra="forbid", strict=True)
+    screen: NodeId
+    notes: NodeId
 
 
 class ArchiveSelection(BaseModel):
@@ -81,6 +90,11 @@ class ExecutionRequest(BaseModel):
     renderNodeId: Annotated[str, Field(pattern=r'^\d+:\d+$', max_length=160)] | None = None
     tableStateBindings: SourceTableStateBindings | None = None
     scopeReview: JsonObject | None = None
+    storyContractVersion: Annotated[int, Field(ge=2, le=2, strict=True)] | None = None
+    storyForm: StoryForm | None = None
+    # Any, not JsonValue: this model strips the text of JsonValue, and what a reviewer wrote
+    # must reach the engine unchanged. The engine owns the contract of the record.
+    storyReview: dict[str, Any] | None = None
     _screen_contract: dict | None = PrivateAttr(default=None)
     _story_geometry_blobs: tuple[dict, ...] = PrivateAttr(default=())
 
@@ -106,6 +120,7 @@ class ExecutionRequest(BaseModel):
             raise ValueError('SOURCE_TABLE_STATE_BINDING_INVALID')
         if self.scopeReview is not None and (self.kind != 'SCREEN' or self.operation != 'GENERATE'):
             raise ValueError('Scope review applies only to saved Screen generation.')
+        self._validate_story()
         if self.renderNodeId is not None and (self.kind != 'SCREEN' or self.operation != 'ANALYZE' or self.inputMode != 'SOURCE'):
             raise ValueError('Render selection applies only to Screen analysis.')
         if self.figmaConnection is not None and self.sourceAcquisition in {'MCP_ONLY', 'LOCAL_FILE'}:
@@ -150,6 +165,16 @@ class ExecutionRequest(BaseModel):
         elif self.analysisJobId is not None or self.analysis is not None or self.workflowId is not None:
             raise ValueError("Analysis starts without a prior checkpoint.")
         return self
+
+
+    def _validate_story(self):
+        if self.storyContractVersion is not None and (self.kind != 'STORY' or self.operation != 'ANALYZE' or self.engine != 'NOVA' or not self.archive):
+            raise ValueError('The Story contract applies only to the NOVA analysis of a registered local plan.')
+        if self.storyForm is not None and self.storyContractVersion is None:
+            raise ValueError('Layers can be pointed at only under the Story contract.')
+        if self.storyReview is not None and (self.kind != 'STORY' or self.operation != 'GENERATE' or self.engine != 'NOVA' or not self.workflowId
+                or self.storyReview.get('workflowId') != self.workflowId or len(encode_json(self.storyReview)) > STORY_REVIEW_BYTES):
+            raise ValueError('A Story review applies only to the generation of its own workflow.')
 
 
 class ExecutionArtifact(BaseModel):
