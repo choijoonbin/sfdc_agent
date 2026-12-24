@@ -7,6 +7,7 @@ from pathlib import Path
 import shutil
 import signal
 import stat
+import subprocess
 import sys
 import tempfile
 from textwrap import dedent
@@ -23,7 +24,7 @@ ANSWER = '{"fixture":"completed"}'
 
 
 class HeadlessLifecycleTests(unittest.IsolatedAsyncioTestCase):
-    def fake_cli(self, *, inherited_stdout=False, hang=False, child_on_identity=False, partial=False):
+    def fake_cli(self, *, inherited_stdout=False, hang=False, child_on_identity=False, partial=False, hold=False):
         directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
         executable = directory / 'fake-kiro'
         executable.write_text(f'#!{sys.executable}\n' + dedent(f'''\
@@ -53,6 +54,8 @@ class HeadlessLifecycleTests(unittest.IsolatedAsyncioTestCase):
                         'content':{{'type':'text','text':'synthetic private partial output'}}}}}}}}), flush=True)
                 if {hang!r}:
                     time.sleep(60)
+                while {hold!r} and not marker.joinpath('release').exists():
+                    time.sleep(0.02)
                 print(json.dumps({{'type':'runFinished','data':{{'status':'success','stopReason':'end_turn',
                     'finalText':{ANSWER!r},'finalTextTruncated':False}}}}), flush=True)
             '''))
@@ -85,6 +88,54 @@ class HeadlessLifecycleTests(unittest.IsolatedAsyncioTestCase):
             await session.close()
             sibling.kill()
             await sibling.wait()
+
+    def late_snapshots(self, directory, *, late):
+        """Time out the first `late` samples of the running model command."""
+        missed = []
+        def snapshot():
+            running = (directory / 'parent-pid').exists()
+            if running and len(missed) < late:
+                missed.append('late')
+                raise subprocess.TimeoutExpired('/bin/ps', 1)
+            rows = _snapshot()
+            if running:
+                (directory / 'release').touch()  # Only now may the held CLI finish.
+            return rows
+        self.enterContext(patch('sfdc_agent.kiro_processes._snapshot', snapshot))
+        return missed
+
+    async def test_late_process_samples_during_a_run_keep_the_answer_and_still_reap_the_writer(self):
+        directory = self.fake_cli(hold=True)
+        missed = self.late_snapshots(directory, late=2)
+        session = HeadlessKiroSession(KEY)
+        try:
+            with self.assertLogs('sfdc_agent.kiro_processes', level='WARNING') as logs:
+                result = await session.call('prompt', {'text': 'synthetic fixture'}, timeout=10)
+            self.assertEqual(result['text'], ANSWER)
+            self.assertEqual(len(missed), 2)
+            self.assertEqual(len(logs.output), 2)
+            self.assert_not_running((directory / 'parent-pid').read_text())
+            self.assert_not_running((directory / 'child-pid').read_text())
+            self.assertFalse(Path((directory / 'workspace').read_text()).exists())
+        finally:
+            await session.close()
+
+    async def test_unbroken_late_process_samples_stop_the_run_without_publishing_an_answer(self):
+        directory = self.fake_cli(hang=True, child_on_identity=True)
+        missed = self.late_snapshots(directory, late=1000)
+        session = HeadlessKiroSession(KEY)
+        try:
+            with self.assertRaises(SessionError) as failed:
+                await session.call('prompt', {'text': 'synthetic fixture'}, timeout=10)
+            self.assertEqual(failed.exception.code, 'KIRO_PROCESS_CLEANUP_FAILED')
+            self.assertEqual(len(missed), 4, 'Three samples, then one strict cleanup observation')
+            self.assert_not_running((directory / 'parent-pid').read_text())
+            home = Path((directory / 'workspace').read_text())
+            self.assertTrue(home.exists(), 'Unproven live ownership must not start deleting its workspace')
+            self.assertFalse((home / 'completed-response.json').exists())
+        finally:
+            await session.close()
+            shutil.rmtree((directory / 'workspace').read_text())
 
     async def test_identity_command_also_reaps_its_detached_support_process(self):
         directory = self.fake_cli(child_on_identity=True)

@@ -2,14 +2,24 @@
 
 import asyncio
 from dataclasses import dataclass
+import logging
 import os
 from pathlib import Path
 import signal
 import subprocess
 
 
+# Consecutive samples a running CLI may miss before its tree counts as unobserved.
+_MISSED_SAMPLE_LIMIT = 3
+logger = logging.getLogger(__name__)
+
+
 class ProcessCleanupError(Exception):
     pass
+
+
+class ProcessMetadataUnavailable(ProcessCleanupError):
+    """No snapshot this time: `ps` was late or failed, which proves nothing."""
 
 
 @dataclass(frozen=True)
@@ -50,6 +60,7 @@ class OwnedProcesses:
         self.root = workspace.parent.resolve()
         self.prefixes = {str(workspace.parent.absolute()) + "/", str(self.root) + "/"}
         self.known = {}
+        self.missed = 0
 
     def _inside(self, value):
         if value.endswith(" (deleted)"):
@@ -70,7 +81,7 @@ class OwnedProcesses:
         try:
             rows = await asyncio.to_thread(_snapshot)
         except (OSError, subprocess.SubprocessError, ValueError) as error:
-            raise ProcessCleanupError("KIRO_PROCESS_METADATA_UNAVAILABLE") from error
+            raise ProcessMetadataUnavailable("KIRO_PROCESS_METADATA_UNAVAILABLE") from error
         rows = [row for row in rows if row.uid == os.getuid() and row.pid != os.getpid()]
         owned = {row.pid for row in rows if self.known.get(row.pid) == row.identity}
         # The direct child PID is held by asyncio; never adopt a replacement PID.
@@ -88,6 +99,23 @@ class OwnedProcesses:
                 raise ProcessCleanupError("KIRO_PROCESS_IDENTITY_CHANGED")
             self.known[row.pid] = row.identity
         return [row for row in selected if not row.state.startswith("Z")]
+
+    async def sample(self):
+        """Record the tree of a CLI that is still running.
+
+        A busy machine can delay one `ps` past its limit. That only widens the gap
+        to the next sample, so it must not discard the run; an unbroken series does.
+        Cleanup never uses this: quiesce() needs every one of its observations.
+        """
+        try:
+            await self.observe()
+        except ProcessMetadataUnavailable:
+            self.missed += 1
+            if self.missed >= _MISSED_SAMPLE_LIMIT:
+                raise
+            logger.warning("Kiro process sample missed (%d of %d); run continues", self.missed, _MISSED_SAMPLE_LIMIT)
+        else:
+            self.missed = 0
 
     async def quiesce(self):
         # The CLI may exit successfully while its detached support node is still

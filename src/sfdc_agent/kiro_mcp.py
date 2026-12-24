@@ -612,7 +612,7 @@ class KiroMcpReader:
                 line = await asyncio.wait_for(self._process.stdout.readline(), timeout=1)
                 break
             except TimeoutError:
-                await self._owned.observe()
+                await self._owned.sample()
                 if self._process.returncode is not None:
                     raise _error("FIGMA_MCP_TRANSPORT_FAILED", "Figma MCP 수집 연결이 종료됐습니다.") from None
         self._bytes += len(line)
