@@ -290,7 +290,7 @@ async def _execute(binary, args, workspace, env, timeout, *, prompt=None, limit=
                 for task in tasks:
                     if task.done():
                         task.result()
-                await owned.observe()
+                await owned.sample()
                 await asyncio.sleep(0.25)
             await owned.quiesce()
             _, output = await asyncio.gather(*tasks)

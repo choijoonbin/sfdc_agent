@@ -2,14 +2,24 @@
 
 import asyncio
 from dataclasses import dataclass
+import logging
 import os
 from pathlib import Path
 import signal
 import subprocess
 
 
+# Consecutive missing snapshots after which a process tree counts as unobserved.
+_MISSED_SNAPSHOT_LIMIT = 3
+logger = logging.getLogger(__name__)
+
+
 class ProcessCleanupError(Exception):
     pass
+
+
+class ProcessMetadataUnavailable(ProcessCleanupError):
+    """No snapshot this time: `ps` was late or failed, which proves nothing."""
 
 
 @dataclass(frozen=True)
@@ -50,6 +60,7 @@ class OwnedProcesses:
         self.root = workspace.parent.resolve()
         self.prefixes = {str(workspace.parent.absolute()) + "/", str(self.root) + "/"}
         self.known = {}
+        self.missed = 0
 
     def _inside(self, value):
         if value.endswith(" (deleted)"):
@@ -70,7 +81,7 @@ class OwnedProcesses:
         try:
             rows = await asyncio.to_thread(_snapshot)
         except (OSError, subprocess.SubprocessError, ValueError) as error:
-            raise ProcessCleanupError("KIRO_PROCESS_METADATA_UNAVAILABLE") from error
+            raise ProcessMetadataUnavailable("KIRO_PROCESS_METADATA_UNAVAILABLE") from error
         rows = [row for row in rows if row.uid == os.getuid() and row.pid != os.getpid()]
         owned = {row.pid for row in rows if self.known.get(row.pid) == row.identity}
         # The direct child PID is held by asyncio; never adopt a replacement PID.
@@ -89,10 +100,36 @@ class OwnedProcesses:
             self.known[row.pid] = row.identity
         return [row for row in selected if not row.state.startswith("Z")]
 
+    async def sample(self):
+        """Record the tree of a CLI that is still running.
+
+        A busy machine can delay one `ps` past its limit. That only widens the gap
+        to the next sample, so it must not discard the run; an unbroken series does.
+        Cleanup never uses this: it may repeat an observation but not go without it.
+        """
+        try:
+            await self.observe()
+        except ProcessMetadataUnavailable:
+            self.missed += 1
+            if self.missed >= _MISSED_SNAPSHOT_LIMIT:
+                raise
+            logger.warning("Kiro process sample missed (%d of %d); run continues", self.missed, _MISSED_SNAPSHOT_LIMIT)
+        else:
+            self.missed = 0
+
+    async def _confirm(self):
+        """Observe for cleanup: ask a late `ps` again, never go on without its answer."""
+        for _ in range(_MISSED_SNAPSHOT_LIMIT - 1):
+            try:
+                return await self.observe()
+            except ProcessMetadataUnavailable:
+                await asyncio.sleep(0.1)
+        return await self.observe()
+
     async def quiesce(self):
         # The CLI may exit successfully while its detached support node is still
         # flushing session files. Signal only this exact run, on every outcome.
-        rows = await self.observe()
+        rows = await self._confirm()
         for action, grace in ((signal.SIGTERM, 0.4), (signal.SIGKILL, 1.0)):
             for row in sorted(rows, key=lambda value: value.pid == self.leader):
                 try:
@@ -102,11 +139,11 @@ class OwnedProcesses:
             deadline = asyncio.get_running_loop().time() + grace
             while rows and asyncio.get_running_loop().time() < deadline:
                 await asyncio.sleep(0.03)
-                rows = await self.observe()
+                rows = await self._confirm()
             if not rows:
                 # One more observation catches a final support-process spawn.
                 await asyncio.sleep(0.03)
-                rows = await self.observe()
+                rows = await self._confirm()
                 if not rows:
                     return
         raise ProcessCleanupError("KIRO_OWNED_PROCESS_STILL_RUNNING")
